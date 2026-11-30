@@ -18,9 +18,10 @@ export function fakeEditor() {
     dropLive: false,
     setCallbacks: (c: Callbacks) => void (cb = c),
     setKeyHandler: () => {},
-    createDoc: (id: string, content: string) => {
-      const text = norm(content).replace(/^\uFEFF/, ""); // like the real editor: the BOM isn't part of the text
-      docs.set(id, { text, saved: text });
+    createDoc: (id: string, content: string, saved?: string) => {
+      const strip = (s: string) => norm(s).replace(/^\uFEFF/, ""); // like the real editor: the BOM isn't part of the text
+      const text = strip(content);
+      docs.set(id, { text, saved: saved === undefined ? text : strip(saved) });
     },
     disposeDoc: (id: string) => void docs.delete(id),
     activate: vi.fn(),
@@ -44,6 +45,7 @@ export function fakeEditor() {
       if (d) d.saved = doc ? doc.toString() : d.text;
     },
     savedText: (id: string) => docs.get(id)?.saved ?? null,
+    hasDoc: (id: string) => docs.has(id),
     isDirty: (id: string) => {
       const d = docs.get(id);
       return !!d && d.text !== d.saved;

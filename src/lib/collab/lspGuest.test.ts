@@ -190,8 +190,8 @@ test("go to definition opens the project file at the position", async () => {
   h.call.mockResolvedValue({ ok: true, value: { path: "b.py", line: 0, character: 3 } });
   runViewAction(view, "lsp.gotoDefinition");
   await tick();
-  expect(h.openRemote).toHaveBeenCalledWith("b.py", 1);
-  expect(view.state.selection.main.head).toBe(3);
+  // The column goes along, also for a file that isn't open yet (openRemote places the cursor).
+  expect(h.openRemote).toHaveBeenCalledWith("b.py", 1, [3, 3]);
 });
 
 test("a definition outside the project is a clear message", async () => {
@@ -207,4 +207,79 @@ test("a definition outside the project is a clear message", async () => {
 test("symbols from the host come back as shared paths", async () => {
   h.call.mockResolvedValue({ ok: true, value: [{ name: "f", kind: 12, path: "src/b.py", line: 1, character: 0 }] });
   expect(await remoteLsp.symbols!("f")).toEqual([{ name: "f", kind: 12, path: "collab:src/b.py", line: 1, character: 0 }]);
+});
+
+// ---------------------------------------------------------------- Find All References (#185)
+
+const { refs, clearReferences, openRef } = await import("../code/references.svelte");
+const { viewActionState } = await import("../editorActions");
+const wref = (path: string, line: number, c1: number, c2: number, preview: any = null) => ({ path, range: { start: { line, character: c1 }, end: { line, character: c2 } }, preview });
+
+test("references come from the host and open the shared file at their range", async () => {
+  clearReferences();
+  open("abc = 1\nprint(abc)\n");
+  h.call.mockImplementation(async (m: string) =>
+    m === "lsp.references"
+      ? { ok: true, value: { refs: [wref("src/b.py", 3, 4, 7, { text: "y = abc", from: 4, to: 7 }), wref("a.py", 1, 6, 9, { text: "print(abc)", from: 6, to: 9 })], total: 2, hidden: 5 } }
+      : { ok: true, value: null },
+  );
+  view.dispatch({ selection: { anchor: 1 } });
+  runViewAction(view, "lsp.findReferences");
+  await vi.waitFor(() => expect(refs.results).not.toBeNull());
+  const call = h.call.mock.calls.find((c) => c[0] === "lsp.references")!;
+  expect(call[1]).toMatchObject({ path: "a.py", pos: { line: 0, character: 1 } });
+  expect(call[2].timeoutMs).toBeGreaterThan(60_000);
+  const r = refs.results!;
+  expect(r.symbol).toBe("abc");
+  expect(r.hidden).toBe(5);
+  expect(r.groups.map((g) => r.label(g.path))).toEqual(["a.py", "src/b.py"]);
+  h.openRemote.mockClear();
+  await openRef({ group: 1, item: 0 }, true);
+  expect(h.openRemote).toHaveBeenCalledWith("src/b.py", 4, [4, 7]);
+});
+
+test("a malformed answer, an old host and an empty answer are handled", async () => {
+  clearReferences();
+  open("abc\n");
+  vi.mocked(ui.toast).mockClear();
+  h.call.mockResolvedValue({ ok: true, value: { refs: [wref("../x", 0, 0, 1)], total: 1, hidden: 0 } });
+  runViewAction(view, "lsp.findReferences");
+  await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.refsFailed"), "error"));
+  expect(refs.results).toBeNull();
+
+  h.call.mockResolvedValue({ ok: false, error: { code: "unknown_method" } });
+  runViewAction(view, "lsp.findReferences");
+  await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith("unknown_method", "error"));
+
+  h.call.mockResolvedValue({ ok: true, value: { refs: [], total: 0, hidden: 2 } });
+  runViewAction(view, "lsp.findReferences");
+  await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.refs.hidden", { n: "2" })));
+  expect(refs.loading).toBeNull();
+});
+
+test("a host whose server can't find references disables the action", async () => {
+  open("abc\n");
+  expect(viewActionState(view, "lsp.findReferences")).toBe("enabled"); // nothing known yet
+  applyDocs({ docs: { "a.py": { ...entry("abc\n", []), features: { ...features, references: false } } } });
+  expect(viewActionState(view, "lsp.findReferences")).toBe("disabled");
+});
+
+test("a new lookup cancels the one still running", async () => {
+  clearReferences();
+  open("abc def\n");
+  const signals: AbortSignal[] = [];
+  h.call.mockImplementation((m: string, _p: unknown, o: { signal: AbortSignal }) => {
+    if (m !== "lsp.references") return Promise.resolve({ ok: true, value: null });
+    signals.push(o.signal);
+    return signals.length === 1
+      ? new Promise((r) => o.signal.addEventListener("abort", () => r({ ok: false, error: { code: "cancelled" } })))
+      : Promise.resolve({ ok: true, value: { refs: [wref("a.py", 0, 4, 7)], total: 1, hidden: 0 } });
+  });
+  vi.mocked(ui.toast).mockClear();
+  runViewAction(view, "lsp.findReferences");
+  view.dispatch({ selection: { anchor: 5 } });
+  runViewAction(view, "lsp.findReferences");
+  await vi.waitFor(() => expect(refs.results?.symbol).toBe("def"));
+  expect(signals[0].aborted).toBe(true);
+  expect(ui.toast).not.toHaveBeenCalled();
 });

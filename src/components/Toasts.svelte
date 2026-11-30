@@ -4,7 +4,10 @@
 
 <div class="toasts">
   {#each ui.toasts as t (t.id)}
-    <div class="toast" class:error={t.kind === "error"}>{t.text}</div>
+    <div class="toast" class:error={t.kind === "error"} class:actionable={!!t.action}>
+      {t.text}
+      {#if t.action}<button class="act" onclick={() => ui.toastAction(t.id)}>{t.action.label}</button>{/if}
+    </div>
   {/each}
 </div>
 
@@ -32,5 +35,8 @@
     /* No open animation: fading/scaling glass (backdrop-filter) makes WebKitGTK flash. */
   }
   .toast.error { color: #e3aaa4; }
+  .toast.actionable { pointer-events: auto; display: flex; align-items: center; gap: 12px; }
+  .act { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--label); background: rgba(var(--fg-rgb), 0.12); }
+  .act:hover { background: rgba(var(--fg-rgb), 0.2); }
   @keyframes drop { from { opacity: 0; transform: translateY(-10px); } }
 </style>

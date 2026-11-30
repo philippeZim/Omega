@@ -38,7 +38,7 @@ describe("layout load()", () => {
     const { zones, open } = load();
     expect(zones.left.views).toEqual(["terminal", "files", "changes", "outline"]);
     expect(zones.right.views).toEqual(["pdf", "debug"]);
-    expect(zones.bottom.views).toEqual(["console", "search"]);
+    expect(zones.bottom.views).toEqual(["console", "search", "references"]);
     expect(zones.left.size).toBe(400);
     expect(zones.right.size).toBe(560); // 0 is not a valid size
     expect(open).toEqual({ code: { bottom: false } });
@@ -50,7 +50,7 @@ describe("layout load()", () => {
     save({ zones: { left: { views: ["files"] } } });
     const { zones } = load();
     expect(zones.left.views).toEqual(["files", "changes", "outline"]);
-    expect(zones.bottom.views).toEqual(["terminal", "console", "search"]);
+    expect(zones.bottom.views).toEqual(["terminal", "console", "search", "references"]);
     expect(new Set(allViews(zones)).size).toBe(VIEWS.length);
   });
 
@@ -70,7 +70,7 @@ describe("layout load()", () => {
     save({ zones: { left: { views: ["files", "terminal"], active: "terminal" } } });
     const { zones } = load();
     expect(zones.left.views).toEqual(["files", "terminal", "changes", "outline"]);
-    expect(zones.bottom.views).toEqual(["console", "search"]);
+    expect(zones.bottom.views).toEqual(["console", "search", "references"]);
     expect(zones.bottom.active).toBeNull();
     expect(new Set(allViews(zones)).size).toBe(VIEWS.length);
   });

@@ -1,14 +1,36 @@
 <script lang="ts">
   import { toolState } from "../lib/tools.svelte";
   import { t } from "../lib/i18n/index.svelte";
+  import { updater } from "../lib/updater.svelte";
 
   const items = $derived(Object.entries(toolState.installing));
   const stage = (s: string) => (s === "extract" ? t("tools.extracting") : s === "install" ? t("tools.installing") : s === "build" ? t("tools.building") : t("tools.downloading"));
   const mb = (n: number) => (n / 1048576).toFixed(n > 10485760 ? 0 : 1);
+  // Omega's own update (#310): download with a real bar, then install and restart.
+  const update = $derived(
+    updater.stage === "download"
+      ? { label: t("app.update.downloading", { version: updater.target }), size: updater.done ? `${mb(updater.done)}${updater.total ? ` / ${mb(updater.total)}` : ""} MB` : "", fill: updater.total ? Math.min(100, (updater.done / updater.total) * 100) : null }
+      : updater.stage === "install"
+        ? { label: t("app.update.installing", { version: updater.target }), size: "", fill: null }
+        : updater.stage === "restart"
+          ? { label: t("app.update.restarting", { version: updater.target }), size: "", fill: 100 }
+          : null,
+  );
 </script>
 
-{#if items.length}
+{#if items.length || update}
   <div class="tool-progress">
+    {#if update}
+      <div class="item">
+        <div class="row">
+          <span class="name">{update.label}</span>
+          <span class="size">{update.size}</span>
+        </div>
+        <div class="bar" class:indeterminate={update.fill === null}>
+          <div class="fill" style="width: {update.fill ?? 100}%"></div>
+        </div>
+      </div>
+    {/if}
     {#each items as [id, p] (id)}
       <div class="item">
         <div class="row">

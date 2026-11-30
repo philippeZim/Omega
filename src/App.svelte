@@ -4,6 +4,7 @@
   import TopBar from "./components/TopBar.svelte";
   import EditorArea from "./components/groups/EditorArea.svelte";
   import Dialog from "./components/Dialog.svelte";
+  import RenamePreview from "./components/RenamePreview.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import Toasts from "./components/Toasts.svelte";
   import ToolProgress from "./components/ToolProgress.svelte";
@@ -15,7 +16,8 @@
   import "./lib/power.svelte";
   import DockZone from "./components/DockZone.svelte";
   import DockOverlay from "./components/DockOverlay.svelte";
-  import { showView, isOverlay, zoneShown, closeOverlays } from "./lib/layout.svelte";
+  import { showView, focusView, isOverlay, zoneShown, closeOverlays } from "./lib/layout.svelte";
+  import { refs } from "./lib/code/references.svelte";
   import NewProjectDialog from "./components/NewProjectDialog.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import FindInFiles from "./components/FindInFiles.svelte";
@@ -78,6 +80,22 @@
     if (floating && !(e.target as HTMLElement).closest("[data-zone=left], [data-zone=right]")) closeOverlays();
   }
 
+  // New references show their view, with the keyboard in the list (#185).
+  // A slow lookup shows the view right away with its progress, but leaves the keyboard where it is.
+  let refsShown = 0, refsWaited = 0;
+  $effect(() => {
+    if (refs.reveal !== refsShown) {
+      refsShown = refs.reveal;
+      focusView("references");
+    }
+  });
+  $effect(() => {
+    if (refs.slow !== refsWaited) {
+      refsWaited = refs.slow;
+      showView("references");
+    }
+  });
+
   // Docking search results shows the search view.
   $effect(() => {
     if (find.showDocked) {
@@ -122,6 +140,7 @@
 {#if report.open}
   <ReportDialog />
 {/if}
+<RenamePreview />
 <Dialog />
 <ContextMenu />
 {#if collab.open}

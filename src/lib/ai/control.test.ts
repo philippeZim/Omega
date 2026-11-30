@@ -235,3 +235,16 @@ describe("control MCP changed in another window", () => {
     expect(control.running).toBe(false);
   });
 });
+
+test("the toast log passes a toast's action on (#186)", async () => {
+  const seen: unknown[][] = [];
+  // The control module wrapped ui.toast at import; what it calls underneath gets every argument.
+  vi.resetModules();
+  const real = { toast: (...a: unknown[]) => void seen.push(a) };
+  vi.doMock("../ui.svelte", () => ({ ui: real }));
+  await import("./control.svelte");
+  const action = { label: "Undo", run: () => {} };
+  real.toast("Renamed", "info", action);
+  expect(seen.at(-1)).toEqual(["Renamed", "info", action]);
+  vi.doUnmock("../ui.svelte");
+});
