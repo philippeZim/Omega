@@ -12,7 +12,7 @@ const m = vi.hoisted(() => ({
 vi.mock("../state.svelte", () => ({ app: { tabs: [] }, activeTab: () => m.active, isRemotePath: () => false }));
 vi.mock("../editor", () => ({ refreshLanguage: () => {} }));
 vi.mock("../ui.svelte", () => ({ ui: { openMenu: m.menu, toast: m.toast } }));
-vi.mock("./lsp.svelte", () => ({ closeLspDoc: () => {}, statusFor: () => m.st }));
+vi.mock("./lsp.svelte", () => ({ closeLspDoc: () => {}, statusFor: () => m.st, notifyFilesChanged: () => {} }));
 vi.mock("./lspExtension", () => ({ restartLanguageServer: m.restart }));
 vi.mock("./langOverride.svelte", () => ({
   effectiveLang: () => m.lang,

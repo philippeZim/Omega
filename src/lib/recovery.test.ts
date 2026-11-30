@@ -17,7 +17,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 vi.mock("./latex/controller.svelte", () => ({ schedule: vi.fn() }));
 vi.mock("./code/lspExtension", () => ({ setLspHooks: vi.fn() }));
-vi.mock("./code/lsp.svelte", () => ({ allClients: () => [], fileUri: (p: string) => "file://" + p, closeLspDoc: vi.fn(), saveLspDoc: vi.fn(async () => {}) }));
+vi.mock("./code/lsp.svelte", () => ({ allClients: () => [], fileUri: (p: string) => "file://" + p, closeLspDoc: vi.fn(), saveLspDoc: vi.fn(async () => {}), notifyFilesChanged: vi.fn() }));
 vi.mock("./markdown/livePreview", () => ({ setLinkHandler: vi.fn(), resolvePath: vi.fn() }));
 vi.mock("./modes", () => ({ modeForPath: () => null }));
 vi.mock("./fsWatch.svelte", () => ({ onFilesChanged: vi.fn(), watchRoot: vi.fn() }));

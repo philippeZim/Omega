@@ -26,6 +26,7 @@ import { onFilesChanged } from "../fsWatch.svelte";
 import * as ed from "../editor";
 import { fsApi, joinPath, basename } from "../api";
 import { viewActions } from "../editorActions";
+import { renameHooks } from "../code/rename.svelte";
 import { ui } from "../ui.svelte";
 import { t } from "../i18n/index.svelte";
 
@@ -1389,6 +1390,31 @@ export async function teardownShare() {
 
 // Presence: publish on tab switches / cursor moves (throttled).
 setInterval(publishPresence, 600);
+
+/**
+ * Rename Symbol (#186) on the host: a project file only guests have open changes in its shared
+ * text, so their unsaved edits stay and everybody sees the rename live (written like a Replace).
+ */
+renameHooks.sharedDoc = (path) => {
+  if (collab.role !== "host" || !app.root || !path.startsWith(app.root + "/")) return null;
+  const d = docs.get(path.slice(app.root.length + 1));
+  if (!d || d.tabId || d.root !== app.root || !d.cleanup.length) return null;
+  return {
+    text: () => d.ytext.toString(),
+    replace: (next) => {
+      const cur = d.ytext.toString();
+      if (cur === next) return;
+      let a = 0;
+      while (a < cur.length && a < next.length && cur[a] === next[a]) a++;
+      let b = 0;
+      while (b < cur.length - a && b < next.length - a && cur[cur.length - 1 - b] === next[next.length - 1 - b]) b++;
+      d.ydoc.transact(() => {
+        d.ytext.delete(a, cur.length - a - b);
+        d.ytext.insert(a, next.slice(a, next.length - b));
+      }, REPLACE_ORIGIN);
+    },
+  };
+};
 
 collabHooks.openRemote = (path) => openRemote(path.slice(REMOTE.length));
 collabHooks.tabOpened = (id, path) => onHostTabOpened(id, path);

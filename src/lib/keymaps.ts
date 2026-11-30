@@ -56,6 +56,7 @@ const VSCODE: Record<string, string[]> = {
   "editor.toggleComment": ["Mod-/"],
   "editor.matchingBracket": ["Mod-Shift-Backslash"],
   "lsp.gotoDefinition": ["F12"],
+  "lsp.rename": ["F2"],
   "lsp.format": ["Shift-Alt-f"],
   "lsp.quickFix": ["Mod-."],
 };
@@ -119,6 +120,7 @@ const JETBRAINS: Record<string, string[]> = {
   "editor.fold": ["Mod-Hyphen"],
   "editor.unfold": ["Mod-Plus", "Mod-="],
   "lsp.gotoDefinition": ["Mod-b"],
+  "lsp.rename": ["Shift-F6"],
   "lsp.format": ["Mod-Alt-l"],
   "lsp.quickFix": ["Alt-Enter"],
 };
@@ -206,6 +208,7 @@ const ECLIPSE: Record<string, string[]> = {
   "editor.gotoLine": ["Mod-l"],
   "editor.matchingBracket": ["Mod-Shift-p"],
   "lsp.gotoDefinition": ["F3"],
+  "lsp.rename": ["Shift-Alt-r"],
   "lsp.format": ["Mod-Shift-f"],
 };
 

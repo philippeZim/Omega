@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ui } from "./ui.svelte";
 
 describe("dialog queue", () => {
@@ -15,5 +15,28 @@ describe("dialog queue", () => {
     ui.closeDialog("reload");
     expect(await conflict).toBe("reload");
     expect(ui.dialog).toBeNull();
+  });
+});
+
+describe("toast with an action (#186)", () => {
+  it("the button runs once and takes the toast away; such a toast stays longer", () => {
+    vi.useFakeTimers();
+    try {
+      const run = vi.fn();
+      ui.toast("Renamed", "info", { label: "Undo", run });
+      const t = ui.toasts.at(-1)!;
+      expect(t.action?.label).toBe("Undo");
+      vi.advanceTimersByTime(5000);
+      expect(ui.toasts).toContain(t);
+      ui.toastAction(t.id);
+      ui.toastAction(t.id);
+      expect(run).toHaveBeenCalledOnce();
+      expect(ui.toasts).not.toContain(t);
+      ui.toast("plain");
+      vi.advanceTimersByTime(4001);
+      expect(ui.toasts.some((x) => x.text === "plain")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

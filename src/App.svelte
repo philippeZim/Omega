@@ -4,6 +4,7 @@
   import TopBar from "./components/TopBar.svelte";
   import EditorArea from "./components/groups/EditorArea.svelte";
   import Dialog from "./components/Dialog.svelte";
+  import RenamePreview from "./components/RenamePreview.svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import Toasts from "./components/Toasts.svelte";
   import ToolProgress from "./components/ToolProgress.svelte";
@@ -122,6 +123,7 @@
 {#if report.open}
   <ReportDialog />
 {/if}
+<RenamePreview />
 <Dialog />
 <ContextMenu />
 {#if collab.open}
