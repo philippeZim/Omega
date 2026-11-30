@@ -2,6 +2,24 @@
 
 All notable changes to Omega are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Omega uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-11-30
+
+### Added
+
+- **Find All References:** Shift+F12 (or Alt+F7, the editor's context menu or the command palette) lists every use of the symbol at the cursor in a new References view: grouped by file, each with its line and the match marked. Move through it with the arrow keys and Enter, or jump from reference to reference with F4 and Shift+F4. Works for Code Together guests too.
+- **Rename Symbol:** F2 (or Shift+F6) renames a variable, function or class across the project in a box right at the symbol. When the rename reaches other files, a preview shows every changed line before anything is written. Open and closed files change together or not at all, and Undo puts them all back.
+- **Crash recovery:** unsaved work, also in tabs that were never saved, is kept while you type. After a crash, power loss or forced quit Omega brings it back, marked as recovered.
+- **About Omega:** a new Settings tab shows the installed version, checks for updates and links to the release notes.
+
+### Changed
+
+- Updating Omega shows its progress: the download, the install and a notice before the restart. After the restart a message confirms the new version.
+- Settings tabs wrap onto a second row in narrow windows instead of being cut off.
+
+### Security
+
+- **Every downloaded tool is verified:** language servers, toolchains and debuggers Omega installs are checked against the checksum their publisher released for that exact version. A download that doesn't match is deleted and nothing is installed.
+
 ## [0.2.1] - 2026-11-26
 
 ### Added
