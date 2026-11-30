@@ -11,9 +11,27 @@ import { t } from "./i18n/index.svelte";
 import { ui } from "./ui.svelte";
 import { flushAutosave, unsavedTabs } from "./state.svelte";
 
-export const updater = $state({ busy: false, progress: 0, version: "" });
+export type UpdateStage = "" | "download" | "install" | "restart";
 
-getVersion().then((v) => (updater.version = v)).catch(() => {});
+/** `stage`, `done`/`total` (bytes) and `target` drive the progress card in ToolProgress.svelte (#310). */
+export const updater = $state({ busy: false, version: "", stage: "" as UpdateStage, done: 0, total: 0, target: "" });
+
+/** Set right before the relaunch, so the new version can confirm the update once it is up. */
+const UPDATED_KEY = "update.installed";
+/** How long "Restarting …" stays on screen before the window goes away. */
+const RESTART_DELAY = 1200;
+
+getVersion()
+  .then((v) => {
+    updater.version = v;
+    let installed: string | null = null;
+    try {
+      installed = localStorage.getItem(UPDATED_KEY);
+      localStorage.removeItem(UPDATED_KEY);
+    } catch {}
+    if (installed && installed === v) ui.toast(t("app.update.installed", { version: v }));
+  })
+  .catch(() => {});
 
 export async function checkForUpdates(manual = false) {
   if (updater.busy) return;
@@ -51,23 +69,26 @@ export async function checkForUpdates(manual = false) {
     updater.busy = false;
     return;
   }
+  updater.target = update.version;
+  updater.done = updater.total = 0;
+  updater.stage = "download";
   try {
-    let total = 0;
-    let done = 0;
-    ui.toast(t("app.update.downloading"));
     await update.downloadAndInstall((ev) => {
-      if (ev.event === "Started") total = ev.data.contentLength ?? 0;
-      else if (ev.event === "Progress") {
-        done += ev.data.chunkLength;
-        if (total) updater.progress = done / total;
-      }
+      if (ev.event === "Started") updater.total = ev.data.contentLength ?? 0;
+      else if (ev.event === "Progress") updater.done += ev.data.chunkLength;
+      else if (ev.event === "Finished") updater.stage = "install";
     });
+    updater.stage = "restart";
+    try {
+      localStorage.setItem(UPDATED_KEY, update.version);
+    } catch {}
+    await new Promise((r) => setTimeout(r, RESTART_DELAY));
     await invoke("window_relaunch");
   } catch (e) {
     ui.toast(t("app.update.failed", { error: String(e) }), "error");
   } finally {
     updater.busy = false;
-    updater.progress = 0;
+    updater.stage = "";
   }
 }
 
