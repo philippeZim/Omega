@@ -8,10 +8,12 @@ import { collab, sessionEndHooks } from "./collab.svelte";
 import { isApproved, isObj, publish, registerMethod, registerTopic, RpcFail } from "./rpc.svelte";
 import {
   LSP_LIMITS, NO_FEATURES, capDiagnostics, hostPaths, isKnownLibrary, isRange, mentionsPrivatePath, parsePositionParams, parseRel, parseStamp, scrubPaths, stampOf,
-  wireDiagnostic, wireEdits, wireFeatures, wireItem, wireMarkup, type HostPaths,
+  wireDiagnostic, wireEdits, wireFeatures, wireItem, wireMarkup, type HostPaths, type WireRef, type WireRefs,
   type LspDocEntry, type LspDocsPayload, type PositionParams, type TextStamp, type WireDiagnostic, type WireEdit, type WireFix, type WireItem, type WireRange,
 } from "./lspProtocol";
-import { guestPathOk, guestScope, sharedDocListeners, sharedDocs, type GuestScope, type SharedDocView } from "./share.svelte";
+import { guestPathOk, guestScope, hostLiveText, sharedDocListeners, sharedDocs, type GuestScope, type SharedDocView } from "./share.svelte";
+import { previewsFrom, refLocations, sortRefs, type RefLoc } from "../code/referencesData";
+import { fromDisk } from "../eol";
 import { app } from "../state.svelte";
 import { fsApi, joinPath } from "../api";
 import { isForeignLang, onLanguageOverride } from "../code/langOverride.svelte";
@@ -49,6 +51,7 @@ declare module "./rpc.svelte" {
     "lsp.format": { params: { path: string; at: TextStamp }; result: { base: TextStamp; edits: WireEdit[] } };
     "lsp.fixes": { params: { path: string; rev: number }; result: { base: TextStamp; fixes: WireFix[][] } | null };
     "lsp.symbols": { params: { query: string }; result: WorkspaceSymbol[] };
+    "lsp.references": { params: PositionParams; result: WireRefs };
   }
 }
 
@@ -594,6 +597,65 @@ registerMethod({
     return out;
   },
 });
+
+/** References can take a server a while in a large project (an index still being built). */
+const REFERENCES_MS = 60_000;
+/** Files read at once for the previews of references. */
+const READS_AT_ONCE = 8;
+
+registerMethod({
+  name: "lsp.references",
+  capability: null, // reading only, like Go to Definition
+  validate: parsePositionParams,
+  handle: async ({ path, at, pos }, { peer, signal }) => {
+    const { s, c, scope } = await synced(path, at, peer, signal);
+    if (!c.capabilities.referencesProvider) refuse("unsupported");
+    const res = await ask(c, "textDocument/references", { textDocument: { uri: s.uri }, position: pos, context: { includeDeclaration: true } }, signal, REFERENCES_MS);
+    // Only files guests may open, also through symlinks; of the others only their number crosses.
+    const all = refLocations(res, (uri) => {
+      if (!uri.startsWith("file://")) throw new Error("not a file");
+      return uriPath(uri);
+    });
+    const allowed = new Map<string, string | null>();
+    for (const abs of new Set(all.map((l) => l.path))) {
+      const rel = scope.rel(abs);
+      allowed.set(abs, rel && (await scope.check(rel)) ? rel : null);
+      if (signal.aborted) refuse("cancelled");
+    }
+    const shared: RefLoc[] = [];
+    for (const l of all) {
+      const rel = allowed.get(l.path);
+      if (rel) shared.push({ ...l, path: rel });
+    }
+    // Every place the server named, also those that aren't files (a JDK class, say).
+    const hidden = refLocations(res, (uri) => uri).length - shared.length;
+    const kept = sortRefs(shared, path).slice(0, LSP_LIMITS.references);
+    const texts = await readShared([...new Set(kept.map((l) => l.path))], scope, signal);
+    if (signal.aborted || !scope.live()) refuse("unavailable");
+    const previews = previewsFrom(kept, (rel) => texts.get(rel));
+    const refs: WireRef[] = kept.map((l) => ({
+      path: l.path,
+      range: { start: { line: l.line, character: l.character }, end: { line: l.endLine, character: l.endCharacter } },
+      preview: previews.get(l) ?? null,
+    }));
+    return { refs, total: shared.length, hidden: Math.max(0, hidden) };
+  },
+});
+
+/** Project files for previews: the live text of open ones, the disk's of the rest (null if unreadable). */
+async function readShared(rels: string[], scope: GuestScope, signal: AbortSignal) {
+  const texts = new Map<string, string | null>();
+  let next = 0;
+  const worker = async () => {
+    while (next < rels.length && !signal.aborted) {
+      const rel = rels[next++];
+      const live = hostLiveText(scope, rel);
+      texts.set(rel, live ?? (await fsApi.readFile(scope.abs(rel)).then(fromDisk, () => null)));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, rels.length) }, worker));
+  return texts;
+}
 
 export const lspSessionFor = (abs: string) => sessions.get(abs) ?? null;
 

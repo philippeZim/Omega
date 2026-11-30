@@ -13,6 +13,8 @@ import { keepFileIndent, syncPrivateStyle } from "./clangFormat";
 import { signatureHelp } from "./lspSignature";
 import { documentHighlights } from "./lspHighlight";
 import { GOTO, GOTO_IDS, gotoTargets, pickerItems, type GotoId, type GotoTarget } from "./lspGoto";
+import { refLocations } from "./referencesData";
+import { beginLookup, buildResults, finishLookup, isLatest } from "./references.svelte";
 import { isForeignLang } from "./langOverride.svelte";
 import { clangdCommand, shadowForLsp } from "./langRun";
 import { runsAlone } from "./projects";
@@ -20,13 +22,22 @@ import { dirname } from "../api";
 
 // ---------------------------------------------------------- app hooks
 
+/** Where a navigation ends: a range on the line (a reference), and whether the editor gets the focus. */
+export interface NavigateTo {
+  endLine?: number;
+  endCh?: number;
+  focus?: boolean;
+}
+
 let hooks = {
   workspace: () => null as string | null,
   askInstall: async (_k: ServerKind, _name: string) => false,
-  navigate: async (_path: string, _line: number, _ch: number) => {},
+  navigate: async (_path: string, _line: number, _ch: number, _to?: NavigateTo) => {},
+  /** A file's text as the server sees it: the open tab's, else the disk's (null if unreadable). */
+  readText: async (_path: string): Promise<string | null> => null,
 };
-export function setLspHooks(h: typeof hooks) {
-  hooks = h;
+export function setLspHooks(h: Omit<typeof hooks, "readText"> & Partial<Pick<typeof hooks, "readText">>) {
+  hooks = { ...hooks, ...h };
   setLspWorkspace(h.workspace);
 }
 
@@ -260,6 +271,9 @@ export const lspTheme = EditorView.baseTheme({
 
 // ---------------------------------------------------------- extension
 
+/** References in a large project can take a server a while (an index still being built). */
+const REFERENCES_MS = 60_000;
+
 /** Delay before an editor reconnects to a restarted language server. */
 const RECONNECT_MS = 1000;
 
@@ -420,6 +434,38 @@ export function lspExtension(path: string, lang: LangInfo): Extension {
     return true;
   }
 
+  /** Find All References (#185): every use of the symbol at the cursor, in the References view. */
+  async function findReferences(view: EditorView) {
+    const c = client;
+    if (!c?.capabilities.referencesProvider) return ui.toast(t("code.lsp.refsUnsupported"));
+    flush();
+    const pos = view.state.selection.main.head;
+    const word = view.state.wordAt(pos);
+    const symbol = word ? view.state.sliceDoc(word.from, word.to) : "";
+    const id = beginLookup(symbol);
+    const res = await c
+      .request("textDocument/references", { textDocument: { uri }, position: toPos(view.state.doc, pos), context: { includeDeclaration: true } }, REFERENCES_MS)
+      .then((r) => ({ ok: true as const, r }), () => ({ ok: false as const }));
+    if (!isLatest(id)) return;
+    if (!res.ok) {
+      finishLookup(id, null);
+      return ui.toast(t("code.lsp.refsFailed"), "error");
+    }
+    const locs = refLocations(res.r, (u) => realPathOf(uriPath(u)));
+    if (!locs.length) {
+      finishLookup(id, null);
+      return ui.toast(symbol ? t("code.lsp.refsNone", { name: symbol }) : t("code.lsp.gotoNone"));
+    }
+    const root = hooks.workspace();
+    const results = await buildResults(locs, path, hooks.readText, {
+      symbol,
+      hidden: 0,
+      open: (item, focus) => hooks.navigate(item.path, item.line, item.character, { endLine: item.endLine, endCh: item.endCharacter, focus }),
+      label: (p) => (root && p.startsWith(root + "/") ? p.slice(root.length + 1) : p),
+    });
+    finishLookup(id, results);
+  }
+
   /** Go to Declaration, Implementation or Type Definition; several results open a picker. */
   async function gotoRelated(view: EditorView, id: GotoId) {
     const c = client;
@@ -465,10 +511,14 @@ export function lspExtension(path: string, lang: LangInfo): Extension {
     viewActions.of({
       "lsp.gotoDefinition": (v) => (gotoDefinition(v), true),
       ...Object.fromEntries(GOTO_IDS.map((id) => [id, (v: EditorView) => (void gotoRelated(v, id), true)])),
+      "lsp.findReferences": (v) => (void findReferences(v), true),
       "lsp.format": (v) => (format(v), true),
       "lsp.quickFix": quickFixAtCursor,
     }),
-    viewActionSupport.of(Object.fromEntries(GOTO_IDS.map((id) => [id, () => !!client?.capabilities[GOTO[id].capability]]))),
+    viewActionSupport.of({
+      ...Object.fromEntries(GOTO_IDS.map((id) => [id, () => !!client?.capabilities[GOTO[id].capability]])),
+      "lsp.findReferences": () => !!client?.capabilities.referencesProvider,
+    }),
     EditorView.domEventHandlers({
       mousedown(e, view) {
         if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return false;

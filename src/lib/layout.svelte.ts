@@ -10,13 +10,14 @@
 import { app, shownModes } from "./state.svelte";
 import { dbg } from "./debug/store.svelte";
 import { find } from "./search/search.svelte";
+import { refs } from "./code/references.svelte";
 import * as ed from "./editor";
 import type { Mode } from "./modes";
 
-export type ViewId = "files" | "changes" | "outline" | "terminal" | "debug" | "console" | "search" | "pdf";
+export type ViewId = "files" | "changes" | "outline" | "terminal" | "debug" | "console" | "search" | "references" | "pdf";
 export type Zone = "left" | "right" | "bottom";
 export const ZONES: Zone[] = ["left", "right", "bottom"];
-export const VIEWS: ViewId[] = ["files", "changes", "outline", "terminal", "debug", "console", "search", "pdf"];
+export const VIEWS: ViewId[] = ["files", "changes", "outline", "terminal", "debug", "console", "search", "references", "pdf"];
 export const MIN_SIZE: Record<Zone, number> = { left: 210, right: 260, bottom: 120 };
 /** Narrowest editor column next to docked side zones; below that the side zones float over it. */
 export const CENTER_MIN = 340;
@@ -32,7 +33,7 @@ type OpenState = Partial<Record<Mode, Partial<Record<Zone, boolean>>>>;
 const DEFAULT_ZONES: Record<Zone, ZoneState> = {
   left: { views: ["files", "changes", "outline"], active: "files", size: 250 },
   right: { views: ["debug", "pdf"], active: null, size: 560 },
-  bottom: { views: ["terminal", "console", "search"], active: "terminal", size: 260 },
+  bottom: { views: ["terminal", "console", "search", "references"], active: "terminal", size: 260 },
 };
 const defaultZone = (v: ViewId): Zone => ZONES.find((z) => DEFAULT_ZONES[z].views.includes(v))!;
 
@@ -161,6 +162,8 @@ export function available(v: ViewId): boolean {
       return dbg.status !== "idle" || dbg.console.length > 0;
     case "search":
       return !!find.docked;
+    case "references":
+      return !!(refs.results || refs.loading);
     default:
       return true;
   }

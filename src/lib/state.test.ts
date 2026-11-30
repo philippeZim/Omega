@@ -829,6 +829,28 @@ describe("too large files (#174)", () => {
       expect(view.dispatch).toHaveBeenCalledWith({ selection: { anchor: 6 }, scrollIntoView: true });
     });
 
+    test("a reference selects its range, and can leave the keyboard where it is (#185)", async () => {
+      await setup({ "/p/b.txt": "one\ntwo\n" });
+      const { navigate, view } = await navigator();
+      await navigate("/p/b.txt", 1, 0, { endLine: 1, endCh: 3, focus: false });
+      expect(view.dispatch).toHaveBeenCalledWith({ selection: { anchor: 4, head: 7 }, scrollIntoView: true });
+      expect(view.focus).not.toHaveBeenCalled();
+      await navigate("/p/b.txt", 0, 1, { endLine: 0, endCh: 99 });
+      expect(view.dispatch).toHaveBeenLastCalledWith({ selection: { anchor: 1, head: 3 }, scrollIntoView: true });
+      expect(view.focus).toHaveBeenCalled();
+    });
+
+    test("an open tab's text is what previews read, else the disk's (#185)", async () => {
+      await setup({ "/p/a.txt": "disk a\r\n", "/p/b.txt": "disk b\r\nline" });
+      const tab = await open("/p/a.txt");
+      ed.type(tab.id, "edited a");
+      const { setLspHooks } = await import("./code/lspExtension");
+      const hooks = vi.mocked(setLspHooks).mock.calls.at(-1)![0];
+      expect(await hooks.readText!("/p/a.txt")).toBe("edited a");
+      expect(await hooks.readText!("/p/b.txt")).toBe("disk b\nline");
+      await expect(hooks.readText!("/p/none.txt")).rejects.toBeDefined();
+    });
+
     test("the read-only start of the file counts as that file", async () => {
       await setup({ "/p/big.log": "" });
       tooLarge("/p/big.log");

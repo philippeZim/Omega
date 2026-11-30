@@ -5,6 +5,7 @@
   import { t } from "../lib/i18n/index.svelte";
   import { git, refresh as gitRefresh } from "../lib/git/git.svelte";
   import { find } from "../lib/search/search.svelte";
+  import { refs, clearReferences } from "../lib/code/references.svelte";
   import FilesView from "./views/FilesView.svelte";
   import OutlineView from "./views/OutlineView.svelte";
   import TerminalView from "./views/TerminalView.svelte";
@@ -13,6 +14,7 @@
   import DebugPanel from "./DebugPanel.svelte";
   import DebugConsole from "./DebugConsole.svelte";
   import SearchDock from "./SearchDock.svelte";
+  import ReferencesDock from "./ReferencesDock.svelte";
   import PdfPanel from "./PdfPanel.svelte";
 
   let { zone }: { zone: Zone } = $props();
@@ -33,6 +35,10 @@
       case "debug": return t("layout.debugger");
       case "console": return t("code.term.debugConsole");
       case "search": return find.docked ? t("code.term.search", { query: find.docked.query }) : t("commands.group.search");
+      case "references": {
+        const name = refs.loading?.symbol ?? refs.results?.symbol;
+        return name ? t("code.refs.tab", { name }) : t("commands.cmd.view.references");
+      }
       case "pdf": return "PDF";
     }
   }
@@ -114,6 +120,8 @@
           {#if v === "changes" && git.changes.length}<span class="count" title={String(git.changes.length)}>{compactCount(git.changes.length)}</span>{/if}
           {#if v === "search"}
             <span class="x" role="button" tabindex="-1" aria-label={t("common.close")} onpointerdown={(e) => e.stopPropagation()} onclick={(e) => { e.stopPropagation(); find.docked = null; }} onkeydown={() => {}}><Glyph name="x" size={7} /></span>
+          {:else if v === "references"}
+            <span class="x" role="button" tabindex="-1" aria-label={t("code.refs.close")} onpointerdown={(e) => e.stopPropagation()} onclick={(e) => { e.stopPropagation(); clearReferences(); }} onkeydown={() => {}}><Glyph name="x" size={7} /></span>
           {/if}
         </button>
       {/each}
@@ -137,6 +145,7 @@
         {:else if active === "debug"}<DebugPanel />
         {:else if active === "console"}<DebugConsole />
         {:else if active === "search"}<SearchDock />
+        {:else if active === "references"}<ReferencesDock />
         {:else if active === "pdf"}<PdfPanel />
         {/if}
       </div>

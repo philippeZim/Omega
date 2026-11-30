@@ -500,3 +500,88 @@ describe("lspExtension diagnostics", () => {
     expect(next.exitListeners.size).toBe(1);
   });
 });
+
+describe("lspExtension Find All References (#185)", () => {
+  const ref = (uri: string, line: number, c1: number, c2: number) => ({ uri, range: range(line, c1, line, c2) });
+  let refs: typeof import("./references.svelte").refs;
+  let mod: typeof import("./references.svelte");
+  beforeEach(async () => {
+    mod = await import("./references.svelte");
+    refs = mod.refs;
+    mod.clearReferences();
+  });
+
+  test("asks with the declaration, groups the answer and opens a reference with its range", async () => {
+    const navigate = vi.fn(async () => {});
+    const texts: Record<string, string> = { "/w/proj/other.py": "import a\n    use(abc)\n" };
+    setLspHooks({ workspace: () => "/w/proj", askInstall: async () => false, navigate, readText: async (p) => texts[p] ?? null });
+    const c = fakeClient({
+      capabilities: { referencesProvider: true },
+      request: vi.fn(async () => [ref(fileUri("/w/proj/other.py"), 1, 8, 11), ref(URI, 0, 0, 3), ref(fileUri("/w/proj/gone.py"), 4, 0, 3)]),
+    });
+    const v = await mountWith(c, "abc = 1\n");
+    v.dispatch({ selection: { anchor: 1 } });
+    expect(viewActionState(v, "lsp.findReferences")).toBe("enabled");
+    runViewAction(v, "lsp.findReferences");
+    await vi.waitFor(() => expect(refs.results).not.toBeNull());
+    expect(c.request).toHaveBeenCalledWith("textDocument/references", { textDocument: { uri: URI }, position: pos(0, 1), context: { includeDeclaration: true } }, 60_000);
+    const r = refs.results!;
+    expect(r.symbol).toBe("abc");
+    expect(r.total).toBe(3);
+    // The file asked from first, then by path.
+    expect(r.groups.map((g) => r.label(g.path))).toEqual(["main.py", "gone.py", "other.py"]);
+    const other = r.groups[2].items[0];
+    expect(other.preview).toEqual({ text: "use(abc)", from: 4, to: 7 });
+    expect(r.groups[1].items[0].preview).toBeNull(); // unreadable: listed without a line
+    expect(refs.loading).toBeNull();
+    await mod.openRef({ group: 2, item: 0 }, false);
+    expect(navigate).toHaveBeenCalledWith("/w/proj/other.py", 1, 8, { endLine: 1, endCh: 11, focus: false });
+    expect(refs.current).toEqual({ group: 2, item: 0 });
+    // F4 goes on to the next one, wrapping around.
+    mod.stepReference(1);
+    expect(navigate).toHaveBeenLastCalledWith(r.groups[0].path, 0, 0, { endLine: 0, endCh: 3, focus: true });
+  });
+
+  test("nothing found, a failing server or one without the feature only says so", async () => {
+    setLspHooks({ workspace: () => null, askInstall: async () => false, navigate: vi.fn(async () => {}) });
+    vi.mocked(ui.toast).mockClear();
+    const none = await mountWith(fakeClient({ capabilities: { referencesProvider: true }, request: vi.fn(async () => []) }), "abc");
+    runViewAction(none, "lsp.findReferences");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.refsNone", { name: "abc" })));
+    expect(refs.results).toBeNull();
+    expect(refs.loading).toBeNull();
+    // No word under the cursor: no empty quotes in the message.
+    const blank = await mountWith(fakeClient({ capabilities: { referencesProvider: true }, request: vi.fn(async () => []) }), "  ");
+    runViewAction(blank, "lsp.findReferences");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.gotoNone")));
+
+    const failing = await mountWith(fakeClient({ capabilities: { referencesProvider: true }, request: vi.fn(async () => { throw new Error("boom"); }) }), "abc");
+    runViewAction(failing, "lsp.findReferences");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.refsFailed"), "error"));
+
+    const without = await mountWith(fakeClient({ capabilities: {} }), "abc");
+    expect(viewActionState(without, "lsp.findReferences")).toBe("disabled");
+    runViewAction(without, "lsp.findReferences");
+    expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.refsUnsupported"));
+  });
+
+  test("a slower earlier lookup can't replace a newer one", async () => {
+    setLspHooks({ workspace: () => null, askInstall: async () => false, navigate: vi.fn(async () => {}), readText: async () => null });
+    let releaseFirst!: (v: unknown) => void;
+    const first = new Promise((r) => (releaseFirst = r));
+    let n = 0;
+    const c = fakeClient({
+      capabilities: { referencesProvider: true },
+      request: vi.fn(() => (n++ === 0 ? first : Promise.resolve([ref(URI, 0, 4, 7)]))),
+    });
+    const v = await mountWith(c, "abc def");
+    v.dispatch({ selection: { anchor: 1 } });
+    runViewAction(v, "lsp.findReferences");
+    v.dispatch({ selection: { anchor: 5 } });
+    runViewAction(v, "lsp.findReferences");
+    await vi.waitFor(() => expect(refs.results?.symbol).toBe("def"));
+    releaseFirst([ref(URI, 0, 0, 3)]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(refs.results?.symbol).toBe("def");
+  });
+});
