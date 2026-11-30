@@ -405,8 +405,8 @@
   header, .tabs { max-width: calc(900px + 2 * 34px); }
   header { padding-left: 34px; padding-right: 26px; }
   .tabs { padding-left: 30px; }
-  .tabs { display: flex; gap: 6px; padding: 6px 30px 10px; overflow-x: auto; flex-shrink: 0; }
-  .tabs::-webkit-scrollbar { height: 0; }
+  /* Tabs wrap onto a second row in narrow windows: a sideways-scrolling row hid the last tabs (#309). */
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 30px 10px; flex-shrink: 0; }
   .tab { flex-shrink: 0; white-space: nowrap; }
   .tab { height: 32px; padding: 0 16px; border-radius: 999px; font-size: 13px; font-weight: 600; color: var(--label-2); background: rgba(var(--fg-rgb), 0.05); transition: background 0.2s, color 0.2s; }
   .tab:hover { color: var(--label); background: rgba(var(--fg-rgb), 0.1); }
