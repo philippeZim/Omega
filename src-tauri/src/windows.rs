@@ -517,6 +517,11 @@ pub fn window_boot(app: AppHandle, window: tauri::WebviewWindow) -> Value {
     json!({ "root": boot.root, "files": boot.files, "ifEmpty": boot.if_empty, "windows": labels(&app) })
 }
 
+/// Labels of the windows in the session (open or about to load).
+pub fn open_labels(app: &AppHandle) -> Vec<String> {
+    labels(app)
+}
+
 fn labels(app: &AppHandle) -> Vec<String> {
     app.state::<Registry>().entries.lock().unwrap().iter().map(|e| e.label.clone()).collect()
 }
