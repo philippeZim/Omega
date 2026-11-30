@@ -20,7 +20,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("./latex/controller.svelte", () => ({ schedule: vi.fn() }));
 vi.mock("./code/lspExtension", () => ({ setLspHooks: vi.fn() }));
 const lspDocs = vi.hoisted(() => ({ close: vi.fn(), save: vi.fn(async () => {}) }));
-vi.mock("./code/lsp.svelte", () => ({ allClients: () => [], fileUri: (p: string) => "file://" + p, closeLspDoc: lspDocs.close, saveLspDoc: lspDocs.save }));
+vi.mock("./code/lsp.svelte", () => ({ allClients: () => [], fileUri: (p: string) => "file://" + p, closeLspDoc: lspDocs.close, saveLspDoc: lspDocs.save, notifyFilesChanged: vi.fn() }));
 vi.mock("./markdown/livePreview", () => ({ setLinkHandler: vi.fn(), resolvePath: vi.fn() }));
 // Off by default; the tab mode tests (#302) switch it on.
 const modeMap = vi.hoisted(() => ({ on: false }));
@@ -860,6 +860,18 @@ describe("too large files (#174)", () => {
       expect(headTab()).toBeTruthy();
       expect(view.dispatch).toHaveBeenCalledWith({ selection: { anchor: 1 }, scrollIntoView: true });
     });
+  });
+
+  test("a rename can't change a tab that shows only the start of its file (#186)", async () => {
+    await setup({ "/p/a.txt": "one", "/p/big.log": "" });
+    const a = await open("/p/a.txt");
+    tooLarge("/p/big.log");
+    ui.nextChoice = "head";
+    await st.openFile("/p/big.log");
+    const { renameHooks } = await import("./code/rename.svelte");
+    expect(renameHooks.openDoc("/p/a.txt")).toBe(a.id);
+    expect(renameHooks.openDoc("/p/big.log")).toBe("readonly");
+    expect(renameHooks.openDoc("/p/closed.txt")).toBeNull();
   });
 
   test("the read-only start has no path and can never be saved over the file", async () => {

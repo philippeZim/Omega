@@ -19,6 +19,7 @@ import { settings, setSize } from "./settings.svelte";
 import { runner, runAction, stopRun, openNewProject } from "./code/runner.svelte";
 import { openLanguageMenu } from "./code/langMenu";
 import { refs, stepReference } from "./code/references.svelte";
+import { rename, undoLastRename } from "./code/rename.svelte";
 import * as debug from "./debug/debugger.svelte";
 import { dbg } from "./debug/store.svelte";
 import { setTerminalKeyFilter } from "./terminal.svelte";
@@ -151,6 +152,7 @@ const APP_COMMANDS: CommandDef[] = [
   { id: "layout.zen", group: "window", keys: ["Mod-Shift-F11"], run: toggleZen, inTerminal: true },
 
   { id: "code.language", group: "code", keys: [], run: () => openLanguageMenu(), modes: ["code"] },
+  { id: "lsp.undoRename", group: "code", keys: [], run: () => undoLastRename(), when: () => !!rename.last },
   { id: "run.run", group: "run", keys: ["Shift-F10"], run: () => runAction(runner.project?.run), modes: ["code"] },
   { id: "run.build", group: "run", keys: ["Mod-F9"], run: () => runAction(runner.project?.build), modes: ["code"] },
   { id: "run.test", group: "run", keys: [], run: () => runAction(runner.project?.test), modes: ["code"] },

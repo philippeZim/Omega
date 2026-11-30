@@ -15,6 +15,9 @@ import { documentHighlights } from "./lspHighlight";
 import { GOTO, GOTO_IDS, gotoTargets, pickerItems, type GotoId, type GotoTarget } from "./lspGoto";
 import { refLocations } from "./referencesData";
 import { beginLookup, buildResults, finishLookup, isLatest } from "./references.svelte";
+import { editsByFile, parsePrepare, validName } from "./renameData";
+import { askPreview, applyPlan, planRename, rename, undoLastRename } from "./rename.svelte";
+import { openRenameBox, renameBox } from "./renameBox";
 import { isForeignLang } from "./langOverride.svelte";
 import { clangdCommand, shadowForLsp } from "./langRun";
 import { runsAlone } from "./projects";
@@ -273,6 +276,8 @@ export const lspTheme = EditorView.baseTheme({
 
 /** References in a large project can take a server a while (an index still being built). */
 const REFERENCES_MS = 60_000;
+/** A rename across a large project can take a server a while. */
+const RENAME_MS = 60_000;
 
 /** Delay before an editor reconnects to a restarted language server. */
 const RECONNECT_MS = 1000;
@@ -466,6 +471,84 @@ export function lspExtension(path: string, lang: LangInfo): Extension {
     finishLookup(id, results);
   }
 
+  /** Rename Symbol (#186): asks where a rename can start, then opens the inline box there. */
+  async function startRename(view: EditorView) {
+    const c = client;
+    if (!c?.capabilities.renameProvider) return ui.toast(t("code.lsp.renameUnsupported"));
+    flush();
+    const doc = view.state.doc;
+    const pos = view.state.selection.main.head;
+    let from: number, to: number, value: string;
+    const word = () => {
+      const w = view.state.wordAt(pos);
+      return w ? ([w.from, w.to] as const) : null;
+    };
+    if (c.capabilities.renameProvider?.prepareProvider) {
+      const res = await c.request("textDocument/prepareRename", { textDocument: { uri }, position: toPos(doc, pos) }).then((r) => ({ r }), (e: Error) => ({ e }));
+      // Typed or moved on meanwhile: the answer is about text that's gone.
+      if (viewRef !== view || view.state.doc !== doc) return;
+      if ("e" in res) return ui.toast(t("code.lsp.renameRefused", { reason: String(res.e?.message ?? "") }), "error");
+      const p = parsePrepare(res.r);
+      if (!p) return ui.toast(t("code.lsp.renameNotHere"));
+      if (p === "default") {
+        const w = word();
+        if (!w) return ui.toast(t("code.lsp.renameNotHere"));
+        [from, to] = w;
+      } else [from, to] = [toOffset(doc, p.range.start), toOffset(doc, p.range.end)];
+      value = p !== "default" && p.placeholder !== undefined ? p.placeholder : doc.sliceString(from, to);
+    } else {
+      const w = word();
+      if (!w) return ui.toast(t("code.lsp.renameNotHere"));
+      [from, to] = w;
+      value = doc.sliceString(from, to);
+    }
+    const old = value;
+    openRenameBox(view, {
+      from,
+      to,
+      value,
+      label: t("code.rename.label", { name: old }),
+      hint: t("code.rename.hint"),
+      submit: (name, preview) => void doRename(view, doc, pos, old, name, preview),
+    });
+  }
+
+  /** Asks the server for the edits of a rename, previews them when they reach other files, applies them. */
+  async function doRename(view: EditorView, doc: Text, pos: number, oldName: string, newName: string, forcePreview: boolean) {
+    const c = client;
+    if (!c || !validName(newName, oldName)) return;
+    if (viewRef !== view || view.state.doc !== doc) return ui.toast(t("code.lsp.renameStale"), "error");
+    flush();
+    const res = await c
+      .request("textDocument/rename", { textDocument: { uri }, position: toPos(doc, pos), newName }, RENAME_MS)
+      .then((r) => ({ r }), (e: Error) => ({ e }));
+    if ("e" in res) return ui.toast(t("code.lsp.renameRefused", { reason: String(res.e?.message ?? "") }), "error");
+    if (!res.r) return ui.toast(t("code.lsp.renameNotHere"));
+    const byFile = editsByFile(res.r, (u) => {
+      if (!/^file:/i.test(u)) throw new Error("not a file");
+      return realPathOf(uriPath(u));
+    });
+    if (typeof byFile === "string") return ui.toast(t(byFile === "resource_ops" ? "code.lsp.renameFileOps" : "code.lsp.renameBadEdit"), "error");
+    // Only files of this project: a server must never make Omega change a library or the system.
+    const root = hooks.workspace();
+    const inside = (p: string) => p === path || [root, c.root].some((r) => r && (p === r || p.startsWith(r + "/")));
+    const outside = [...byFile.keys()].find((p) => !inside(p));
+    if (outside) return ui.toast(t("code.lsp.renameOutside", { file: outside }), "error");
+    // This file first, then by path.
+    const ordered = new Map([...byFile].sort(([a], [b]) => (a === path ? -1 : b === path ? 1 : a < b ? -1 : 1)));
+    const plan = await planRename(ordered, oldName, newName);
+    if ("error" in plan) return ui.toast(t(plan.error === "readonly" ? "code.lsp.renameReadonly" : plan.error === "unreadable" ? "code.lsp.renameUnreadable" : "code.lsp.renameBadEdit", { file: plan.path }), "error");
+    if (!plan.files.length) return ui.toast(t("code.lsp.renameNothing"));
+    const label = (p: string) => (root && p.startsWith(root + "/") ? p.slice(root.length + 1) : p);
+    const elsewhere = plan.files.length > 1 || plan.files[0].path !== path;
+    if ((elsewhere || forcePreview) && !(await askPreview(plan, label))) return;
+    const r = await applyPlan(plan);
+    if (!r.ok) return ui.toast(t(r.reason === "changed" ? "code.lsp.renameChanged" : "code.lsp.renameWriteFailed", { file: label(r.failed ?? "") }), "error");
+    rename.last = plan;
+    const n = String(plan.changes), files = String(plan.files.length);
+    ui.toast(plan.files.length > 1 ? t("code.rename.done", { old: oldName, name: newName, n, files }) : t("code.rename.doneOne", { old: oldName, name: newName, n }), "info", { label: t("code.rename.undo"), run: () => void undoLastRename() });
+  }
+
   /** Go to Declaration, Implementation or Type Definition; several results open a picker. */
   async function gotoRelated(view: EditorView, id: GotoId) {
     const c = client;
@@ -512,13 +595,16 @@ export function lspExtension(path: string, lang: LangInfo): Extension {
       "lsp.gotoDefinition": (v) => (gotoDefinition(v), true),
       ...Object.fromEntries(GOTO_IDS.map((id) => [id, (v: EditorView) => (void gotoRelated(v, id), true)])),
       "lsp.findReferences": (v) => (void findReferences(v), true),
+      "lsp.rename": (v) => (void startRename(v), true),
       "lsp.format": (v) => (format(v), true),
       "lsp.quickFix": quickFixAtCursor,
     }),
     viewActionSupport.of({
       ...Object.fromEntries(GOTO_IDS.map((id) => [id, () => !!client?.capabilities[GOTO[id].capability]])),
       "lsp.findReferences": () => !!client?.capabilities.referencesProvider,
+      "lsp.rename": () => !!client?.capabilities.renameProvider,
     }),
+    renameBox,
     EditorView.domEventHandlers({
       mousedown(e, view) {
         if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return false;
