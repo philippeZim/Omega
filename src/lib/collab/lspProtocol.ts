@@ -2,6 +2,7 @@
  * Code Together language features: what crosses the wire, and the checks on it. Pure functions, so
  * the rules about host paths and sizes can be tested on their own.
  */
+import { parsePreview, type Preview } from "../code/referencesData";
 
 export const LSP_LIMITS = {
   diagnostics: 500,
@@ -17,6 +18,8 @@ export const LSP_LIMITS = {
   fixTitle: 300,
   fixesPerDiagnostic: 8,
   symbols: 200,
+  /** References in one answer (as many as the References view shows). */
+  references: 5000,
   coordinate: 2 ** 31 - 1,
   /** Language documents guests can keep open on the host's servers. */
   sessions: 32,
@@ -48,6 +51,8 @@ export interface LspFeatures {
   format: boolean;
   codeActions: boolean;
   resolve: boolean;
+  /** Find All References (#185). Absent from hosts before it. */
+  references?: boolean;
 }
 /** One document's language state. `hash`/`len` identify the exact text it was computed for. */
 export interface LspDocEntry {
@@ -272,6 +277,7 @@ export function wireFeatures(caps: any): LspFeatures {
     format: !!caps?.documentFormattingProvider,
     codeActions: !!caps?.codeActionProvider,
     resolve: !!caps?.completionProvider?.resolveProvider,
+    references: !!caps?.referencesProvider,
   };
 }
 
@@ -279,7 +285,8 @@ const isWireDiagnostic = (d: any): d is WireDiagnostic =>
   isRange(d?.range) && typeof d.message === "string" && (d.severity === undefined || Number.isInteger(d.severity)) && (d.source === undefined || typeof d.source === "string");
 
 const isFeatures = (f: any): f is LspFeatures =>
-  Array.isArray(f?.triggers) && f.triggers.every((c: unknown) => typeof c === "string") && ["hover", "definition", "format", "codeActions", "resolve"].every((k) => typeof f[k] === "boolean");
+  Array.isArray(f?.triggers) && f.triggers.every((c: unknown) => typeof c === "string") && ["hover", "definition", "format", "codeActions", "resolve"].every((k) => typeof f[k] === "boolean") &&
+  (f.references === undefined || typeof f.references === "boolean");
 
 /** Guest: an entry from the host, or null if it isn't one. */
 export const isDocEntry = (e: any): e is LspDocEntry =>
@@ -310,6 +317,36 @@ export function parsePositionParams(raw: any): PositionParams | null {
 }
 
 // ------------------------------------------------------------------ results
+
+/** A reference as guests get it: a shared project file, the range, and its line as shown. */
+export interface WireRef {
+  path: string;
+  range: WireRange;
+  preview: Preview | null;
+}
+export interface WireRefs {
+  refs: WireRef[];
+  /** References in shared files, also those over the limit. */
+  total: number;
+  /** References in files guests can't see; only their number crosses. */
+  hidden: number;
+}
+
+/** Guest: the host's answer to `lsp.references`, or null if it isn't one. */
+export function parseWireRefs(v: any): WireRefs | null {
+  if (!Array.isArray(v?.refs) || v.refs.length > LSP_LIMITS.references || !isCoord(v.total) || !isCoord(v.hidden)) return null;
+  const refs: WireRef[] = [];
+  for (const r of v.refs) {
+    const path = parseRel(r?.path);
+    // The host sends project paths only: nothing absolute, no way up.
+    if (!path || path.startsWith("/") || /^[A-Za-z]:|\\/.test(path) || path.split("/").some((seg) => seg === ".." || seg === "") || !isRange(r.range)) return null;
+    const preview = r.preview === null ? null : parsePreview(r.preview);
+    if (r.preview !== null && !preview) return null;
+    const { start, end } = r.range;
+    refs.push({ path, range: { start: { line: start.line, character: start.character }, end: { line: end.line, character: end.character } }, preview });
+  }
+  return { refs, total: Math.max(v.total, refs.length), hidden: v.hidden };
+}
 
 export interface WireEdit {
   range: WireRange;
