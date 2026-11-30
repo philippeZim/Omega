@@ -7,12 +7,13 @@ import { collab } from "./collab.svelte";
 import { blockedByCapability, guestCan } from "./guard";
 import { call, isObj, rpcErrorText, subscribe } from "./rpc.svelte";
 import { REMOTE, openRemote, sharedText } from "./share.svelte";
-import { isDocEntry, stampOf, textHash, type LspDocEntry, type LspDocsPayload, type TextStamp, type WireEdit, type WireFix, type WireItem } from "./lspProtocol";
+import { isDocEntry, parseWireRefs, stampOf, textHash, type LspDocEntry, type LspDocsPayload, type TextStamp, type WireEdit, type WireFix, type WireItem } from "./lspProtocol";
+import { beginLookup, finishLookup, isLatest, resultsWith } from "../code/references.svelte";
 import type { LspTarget } from "./lspHost.svelte";
 import { applyItem, completionOptions, lspTheme, quickFixAtCursor, renderDoc, severityName, toOffset, toPos } from "../code/lspExtension";
 import { remoteLsp } from "../code/remoteLsp";
 import * as ed from "../editor";
-import { viewActions } from "../editorActions";
+import { viewActionSupport, viewActions } from "../editorActions";
 import { ui } from "../ui.svelte";
 import { t } from "../i18n/index.svelte";
 
@@ -187,17 +188,60 @@ async function applyGuestItem(rel: string, list: number, view: EditorView, item:
   applyItem(view, item, from, to, requestPos);
 }
 
-/** Opens a shared file at a position; a tab that's already open also gets the cursor there. */
-async function gotoRemote(rel: string, line: number, character: number) {
+/**
+ * Opens a shared file at a position. `to`: the end of a range to select on that line (a reference),
+ * and whether the editor takes the focus. A file that isn't open yet gets it once the host sent it.
+ */
+async function gotoRemote(rel: string, line: number, character: number, to?: { endLine: number; endCh: number; focus: boolean }) {
   const wasOpen = !!sharedText(rel);
-  await openRemote(rel, line + 1);
-  if (!wasOpen) return;
-  const view = ed.getView();
-  if (!view) return;
-  const l = view.state.doc.line(Math.min(line + 1, view.state.doc.lines));
-  view.dispatch({ selection: { anchor: Math.min(l.to, l.from + character) }, scrollIntoView: true });
-  view.focus();
+  // A range over several lines is shown up to the end of its first one.
+  const end = to ? (to.endLine > line ? Number.MAX_SAFE_INTEGER : Math.max(character, to.endCh)) : character;
+  await openRemote(rel, line + 1, [character, end]);
+  if (!wasOpen || to?.focus === false) return;
+  ed.getView()?.focus();
 }
+
+/** The guest's lookup still running: a new one cancels it on the host too. */
+let refsLookup: AbortController | null = null;
+
+/** Find All References through the host's server; files the host doesn't share are only counted. */
+async function findReferences(rel: string, view: EditorView) {
+  if (entries.get(rel)?.features.references === false) return ui.toast(t("code.lsp.refsUnsupported"));
+  const pos = view.state.selection.main.head;
+  const word = view.state.wordAt(pos);
+  const symbol = word ? view.state.sliceDoc(word.from, word.to) : "";
+  refsLookup?.abort();
+  const ctl = (refsLookup = new AbortController());
+  const id = beginLookup(symbol);
+  const r = await call("lsp.references", { path: rel, at: stamp(rel, view), pos: toPos(view.state.doc, pos) }, { timeoutMs: REFERENCES_MS, signal: ctl.signal });
+  if (refsLookup === ctl) refsLookup = null;
+  if (!isLatest(id)) return;
+  if (!r.ok) {
+    finishLookup(id, null);
+    if (r.error.code === "cancelled") return;
+    return ui.toast(r.error.code === "unsupported" ? t("code.lsp.refsUnsupported") : errorText(r.error.code), "error");
+  }
+  const got = parseWireRefs(r.value);
+  if (!got) {
+    finishLookup(id, null);
+    return ui.toast(t("code.lsp.refsFailed"), "error");
+  }
+  if (!got.refs.length) {
+    finishLookup(id, null);
+    return ui.toast(got.hidden ? t("code.refs.hidden", { n: String(got.hidden) }) : (symbol ? t("code.lsp.refsNone", { name: symbol }) : t("code.lsp.gotoNone")));
+  }
+  const locs = got.refs.map((x) => ({ path: REMOTE + x.path, line: x.range.start.line, character: x.range.start.character, endLine: x.range.end.line, endCharacter: x.range.end.character, preview: x.preview }));
+  const results = resultsWith(locs, REMOTE + rel, {
+    symbol,
+    hidden: got.hidden,
+    open: (item, focus) => gotoRemote(item.path.slice(REMOTE.length), item.line, item.character, { endLine: item.endLine, endCh: item.endCharacter, focus }),
+    label: (p) => p.slice(REMOTE.length),
+  });
+  finishLookup(id, { ...results, total: Math.max(results.total, got.total) });
+}
+
+/** As long as the host's own lookup may take, and a little more. */
+const REFERENCES_MS = 65_000;
 
 async function gotoDefinition(rel: string, view: EditorView, pos = view.state.selection.main.head) {
   const r = await call("lsp.definition", { path: rel, at: stamp(rel, view), pos: toPos(view.state.doc, pos) });
@@ -237,9 +281,11 @@ export function guestLspExtension(rel: string): Extension {
     hover,
     viewActions.of({
       "lsp.gotoDefinition": (v) => (void gotoDefinition(rel, v), true),
+      "lsp.findReferences": (v) => (void findReferences(rel, v), true),
       "lsp.format": (v) => (void format(rel, v), true),
       "lsp.quickFix": quickFixAtCursor,
     }),
+    viewActionSupport.of({ "lsp.findReferences": () => entries.get(rel)?.features.references !== false }),
     EditorView.domEventHandlers({
       mousedown(e, view) {
         if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return false;
