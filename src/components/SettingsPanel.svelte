@@ -22,6 +22,9 @@
   import { runCommand, listShells, shellPref, setDefaultShell } from "../lib/terminal.svelte";
   import { lspSettings, setStrictPython } from "../lib/code/lsp.svelte";
   import { power, setKeepAwake } from "../lib/power.svelte";
+  import { updater, checkForUpdates } from "../lib/updater.svelte";
+  import { REPO } from "../lib/report.svelte";
+  import { openUrl } from "../lib/native";
   import { installs, catalog, refreshInstalls, checkUpdates, updateAvailable, wasChecked, canInstall, manualHint, install, update, remove, type Group } from "../lib/installs.svelte";
 
   const INSTALL_GROUPS: Group[] = ["tool", "lsp", "debug"];
@@ -64,6 +67,7 @@
     { id: "spell", label: "app.settings.tab.spell" },
     { id: "keys", label: "app.settings.tab.keys" },
     { id: "ai", label: "app.settings.tab.ai" },
+    { id: "about", label: "app.settings.tab.about" },
   ] as const;
   let tab = $state<(typeof TABS)[number]["id"]>((localStorage.getItem("settingsTab") as any) || "look");
   $effect(() => localStorage.setItem("settingsTab", tab));
@@ -309,6 +313,25 @@
           {/if}
         </div>
       </section>
+      {:else if tab === "about"}
+      <section>
+        <h2>{t("app.settings.tab.about")}</h2>
+        <p class="desc">{t("app.settings.aboutDesc")}</p>
+        <div class="box">
+          <div class="srow">
+            <div><b>{t("app.settings.version")}</b><span class="sub2">{t("app.settings.versionSub")}</span></div>
+            <span class="pill version">Omega {updater.version || "–"}{import.meta.env.DEV ? ` · ${t("app.settings.versionDev")}` : ""}</span>
+          </div>
+          <div class="srow">
+            <div><b>{t("app.settings.updates")}</b><span class="sub2">{t("app.settings.updatesSub")}</span></div>
+            <button class="btn" disabled={updater.busy} onclick={() => checkForUpdates(true)}>{t("app.settings.checkUpdates")}</button>
+          </div>
+          <div class="srow">
+            <div><b>{t("app.settings.releaseNotes")}</b><span class="sub2">{t("app.settings.releaseNotesSub")}</span></div>
+            <button class="btn ghost" onclick={() => openUrl(`https://github.com/${REPO}/releases`)}>{t("app.settings.releaseNotesOpen")}</button>
+          </div>
+        </div>
+      </section>
       {:else if tab === "keys"}
       <section>
         <h2>{t("app.settings.tab.keys")}</h2>
@@ -421,6 +444,7 @@
   .seg.small button { height: 24px; padding: 0 11px; font-size: 12px; }
   .pill { height: 26px; padding: 0 12px; display: inline-flex; align-items: center; border-radius: 999px; font-size: 12px; color: var(--label-2); background: rgba(var(--fg-rgb), 0.06); white-space: nowrap; }
   .pill.ok { color: var(--label); background: rgba(123, 191, 142, 0.35); }
+  .pill.version { user-select: text; font-variant-numeric: tabular-nums; color: var(--label); }
   .pill.sys { color: var(--label); background: rgba(var(--fg-rgb), 0.1); }
   .ibar { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
   .note.inline { margin: 0; white-space: nowrap; }
