@@ -18,7 +18,7 @@
   import { GOTO_IDS } from "../lib/code/lspGoto";
   import FileViewer from "./FileViewer.svelte";
 
-  const NAV_COMMANDS = ["lsp.gotoDefinition", ...GOTO_IDS];
+  const NAV_COMMANDS = ["lsp.gotoDefinition", ...GOTO_IDS, "lsp.rename"];
 
   /** The editor group this pane belongs to (#219). */
   let { gid }: { gid: string } = $props();

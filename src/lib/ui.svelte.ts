@@ -43,18 +43,31 @@ function openDialog(d: DialogState) {
   else ui.dialog = d;
 }
 
+/** A button on a toast. */
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
 export const ui = $state({
-  toasts: [] as { id: number; text: string; kind: "info" | "error" }[],
+  toasts: [] as { id: number; text: string; kind: "info" | "error"; action?: ToastAction }[],
   dialog: null as DialogState | null,
   menu: null as { x: number; y: number; items: MenuItem[] } | null,
   help: false,
 
-  toast(text: string, kind: "info" | "error" = "info") {
+  /** `action`: a button on the toast (Undo …); such a toast stays a little longer. */
+  toast(text: string, kind: "info" | "error" = "info", action?: ToastAction) {
     const id = Date.now() + Math.random();
-    ui.toasts.push({ id, text, kind });
+    ui.toasts.push({ id, text, kind, ...(action ? { action } : {}) });
     setTimeout(() => {
       ui.toasts = ui.toasts.filter((t) => t.id !== id);
-    }, 4000);
+    }, action ? 10_000 : 4000);
+  },
+  /** Runs a toast's action once and takes the toast away. */
+  toastAction(id: number) {
+    const toast = ui.toasts.find((t) => t.id === id);
+    ui.toasts = ui.toasts.filter((t) => t.id !== id);
+    toast?.action?.run();
   },
 
   choose(title: string, message: string, options: ChoiceOption[]): Promise<string | null> {

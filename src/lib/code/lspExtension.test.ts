@@ -10,6 +10,15 @@ import { runViewAction, viewActionState } from "../editorActions";
 import { indentFor, langFor } from "./languages";
 
 const m = vi.hoisted(() => ({ client: null as any }));
+// Rename (#186): planning and applying are rename.svelte.ts's (tested there); here only what reaches them.
+const rn = vi.hoisted(() => ({ plan: vi.fn(), apply: vi.fn(), preview: vi.fn(), last: null as any }));
+vi.mock("./rename.svelte", () => ({
+  planRename: rn.plan,
+  applyPlan: rn.apply,
+  askPreview: rn.preview,
+  undoLastRename: vi.fn(),
+  rename: { get last() { return rn.last; }, set last(v) { rn.last = v; } },
+}));
 
 // rpc.ts/tools.svelte.ts listen to Tauri events at import time; not needed here.
 vi.mock("../rpc", () => ({ onRpc: () => () => {} }));
@@ -498,5 +507,151 @@ describe("lspExtension diagnostics", () => {
     await vi.waitFor(() => expect(next.open).toHaveBeenCalledWith(URI, "python", "a = 1\n"), { timeout: 3000 });
     expect(next.diagnosticListeners.size).toBe(1);
     expect(next.exitListeners.size).toBe(1);
+  });
+});
+
+describe("lspExtension Rename Symbol (#186)", () => {
+  const OTHER = "/w/proj/other.py";
+  const fileOf = (path: string, edits: number) => ({ path, kind: "disk", pre: "", post: "x", edits: Array(edits).fill(null) });
+
+  beforeEach(() => {
+    setLspHooks({ workspace: () => "/w/proj", askInstall: async () => false, navigate: vi.fn(async () => {}) });
+    rn.plan.mockReset().mockImplementation(async (byFile: Map<string, any[]>, oldName: string, newName: string) => ({
+      oldName, newName, files: [...byFile].map(([p, e]) => fileOf(p, e.length)), changes: [...byFile.values()].reduce((n, e) => n + e.length, 0),
+    }));
+    rn.apply.mockReset().mockResolvedValue({ ok: true });
+    rn.preview.mockReset().mockResolvedValue(true);
+    rn.last = null;
+    vi.mocked(ui.toast).mockClear();
+  });
+
+  const edit = (uri: string, line: number, c1: number, c2: number) => ({ range: range(line, c1, line, c2), newText: "renamed" });
+  /** Starts a rename at `at`, types `name` into the box and presses Enter (Shift+Enter with `preview`). */
+  async function renameAt(v: EditorView, at: number, name: string, preview = false) {
+    v.dispatch({ selection: { anchor: at } });
+    runViewAction(v, "lsp.rename");
+    const input = await vi.waitFor(() => {
+      const el = v.dom.querySelector<HTMLInputElement>(".cm-rename-input");
+      if (!el) throw new Error("no box");
+      return el;
+    });
+    input.value = name;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: preview, bubbles: true }));
+    return input;
+  }
+
+  test("prepareRename's range and placeholder start the box; Enter renames in this file without a preview", async () => {
+    const c = fakeClient({
+      capabilities: { renameProvider: { prepareProvider: true } },
+      request: vi.fn(async (m: string, p: any) =>
+        m === "textDocument/prepareRename" ? { range: range(0, 4, 0, 7), placeholder: "abc" } : m === "textDocument/rename" ? { changes: { [URI]: [edit(URI, 0, 4, 7)] } } : null,
+      ),
+    });
+    const v = await mountWith(c, "let abc = 1");
+    v.dispatch({ selection: { anchor: 5 } });
+    runViewAction(v, "lsp.rename");
+    const input = await vi.waitFor(() => {
+      const el = v.dom.querySelector<HTMLInputElement>(".cm-rename-input");
+      if (!el) throw new Error("no box");
+      return el;
+    });
+    expect(input.value).toBe("abc");
+    expect(v.dom.querySelector(".cm-renaming")?.textContent).toBe("abc");
+    input.value = "total";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(rn.apply).toHaveBeenCalled());
+    expect(c.request).toHaveBeenCalledWith("textDocument/rename", { textDocument: { uri: URI }, position: pos(0, 5), newName: "total" }, 60_000);
+    expect(rn.preview).not.toHaveBeenCalled();
+    expect(rn.last?.newName).toBe("total");
+    expect(v.dom.querySelector(".cm-rename-input")).toBeNull();
+    // The toast offers Undo.
+    expect(vi.mocked(ui.toast).mock.calls.at(-1)?.[2]?.label).toBe(t("code.rename.undo"));
+  });
+
+  test("changes in other files are previewed first, this file first; cancelling changes nothing", async () => {
+    const c = fakeClient({
+      capabilities: { renameProvider: true },
+      request: vi.fn(async (m: string) => (m === "textDocument/rename" ? { documentChanges: [{ textDocument: { uri: fileUri(OTHER), version: null }, edits: [edit("", 3, 0, 3)] }, { textDocument: { uri: URI, version: 1 }, edits: [edit("", 0, 0, 3)] }] } : null)),
+    });
+    const v = await mountWith(c, "abc = 1");
+    rn.preview.mockResolvedValue(false);
+    await renameAt(v, 1, "xyz");
+    await vi.waitFor(() => expect(rn.preview).toHaveBeenCalled());
+    expect([...rn.plan.mock.calls[0][0].keys()]).toEqual([PATH, OTHER]);
+    expect(rn.apply).not.toHaveBeenCalled();
+    // The label is the path in the project.
+    expect(rn.preview.mock.calls[0][1](OTHER)).toBe("other.py");
+  });
+
+  test("Shift+Enter previews a rename in this file too", async () => {
+    const c = fakeClient({ capabilities: { renameProvider: true }, request: vi.fn(async () => ({ changes: { [URI]: [edit("", 0, 0, 3)] } })) });
+    const v = await mountWith(c, "abc = 1");
+    await renameAt(v, 1, "xyz", true);
+    await vi.waitFor(() => expect(rn.apply).toHaveBeenCalled());
+    expect(rn.preview).toHaveBeenCalled();
+  });
+
+  test.each([
+    ["a file outside the project", { changes: { "file:///usr/lib/x.py": [edit("", 0, 0, 1)] } }, "code.lsp.renameOutside"],
+    ["creating or moving files", { documentChanges: [{ kind: "create", uri: "file:///w/proj/n.py" }] }, "code.lsp.renameFileOps"],
+    ["an edit that isn't one", { changes: { [URI]: [{ range: range(0, 3, 0, 1), newText: "x" }] } }, "code.lsp.renameBadEdit"],
+    ["a non-file URI", { changes: { "jdt://x": [edit("", 0, 0, 1)] } }, "code.lsp.renameBadEdit"],
+  ])("%s is refused before anything is planned", async (_n, answer, key) => {
+    const c = fakeClient({ capabilities: { renameProvider: true }, request: vi.fn(async () => answer) });
+    const v = await mountWith(c, "abc = 1");
+    await renameAt(v, 1, "xyz");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(expect.stringContaining(t(key as any, { file: "" }).slice(0, 12)), "error"));
+    expect(rn.plan).not.toHaveBeenCalled();
+    expect(rn.apply).not.toHaveBeenCalled();
+  });
+
+  test("nothing to rename, the server's refusal, the same name, a failed apply", async () => {
+    const prep = fakeClient({ capabilities: { renameProvider: { prepareProvider: true } }, request: vi.fn(async () => null) });
+    const v1 = await mountWith(prep, "abc");
+    runViewAction(v1, "lsp.rename");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.renameNotHere")));
+    expect(v1.dom.querySelector(".cm-rename-input")).toBeNull();
+
+    const refusing = fakeClient({ capabilities: { renameProvider: { prepareProvider: true } }, request: vi.fn(async () => { throw new Error("You cannot rename this element."); }) });
+    const v2 = await mountWith(refusing, "abc");
+    runViewAction(v2, "lsp.rename");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.renameRefused", { reason: "You cannot rename this element." }), "error"));
+
+    const c = fakeClient({ capabilities: { renameProvider: true }, request: vi.fn(async () => ({ changes: { [URI]: [edit("", 0, 0, 3)] } })) });
+    const v3 = await mountWith(c, "abc = 1");
+    await renameAt(v3, 1, "abc");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(c.request).not.toHaveBeenCalledWith("textDocument/rename", expect.anything(), expect.anything());
+
+    rn.apply.mockResolvedValue({ ok: false, failed: "/w/proj/main.py", reason: "changed" });
+    await renameAt(v3, 1, "xyz");
+    await vi.waitFor(() => expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.renameChanged", { file: "main.py" }), "error"));
+    expect(rn.last).toBeNull();
+  });
+
+  test("Escape closes the box without renaming; an edit of the text closes it too", async () => {
+    const c = fakeClient({ capabilities: { renameProvider: true } });
+    const v = await mountWith(c, "abc = 1");
+    v.dispatch({ selection: { anchor: 1 } });
+    runViewAction(v, "lsp.rename");
+    const input = await vi.waitFor(() => {
+      const el = v.dom.querySelector<HTMLInputElement>(".cm-rename-input");
+      if (!el) throw new Error("no box");
+      return el;
+    });
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(v.dom.querySelector(".cm-rename-input")).toBeNull();
+    runViewAction(v, "lsp.rename");
+    await vi.waitFor(() => expect(v.dom.querySelector(".cm-rename-input")).not.toBeNull());
+    v.dispatch({ changes: { from: 0, insert: "x" } });
+    expect(v.dom.querySelector(".cm-rename-input")).toBeNull();
+    expect(c.request).not.toHaveBeenCalledWith("textDocument/rename", expect.anything(), expect.anything());
+  });
+
+  test("a server without rename disables the action", async () => {
+    const v = await mountWith(fakeClient({ capabilities: {} }), "abc");
+    expect(viewActionState(v, "lsp.rename")).toBe("disabled");
+    runViewAction(v, "lsp.rename");
+    expect(ui.toast).toHaveBeenCalledWith(t("code.lsp.renameUnsupported"));
   });
 });

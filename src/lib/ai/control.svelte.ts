@@ -9,7 +9,7 @@ import { snapshotPng } from "./snapshot";
 import { app, activeTab, openFile, save, setMode, setRoot } from "../state.svelte";
 import { guestGuard } from "../collab/guard";
 import { t } from "../i18n/index.svelte";
-import { ui } from "../ui.svelte";
+import { ui, type ToastAction } from "../ui.svelte";
 import * as ed from "../editor";
 import { fsApi, wellFormed } from "../api";
 import { COMMANDS, keysFor, runCommand, availableCommands, palette, isTerminalShortcut } from "../commands.svelte";
@@ -63,10 +63,11 @@ document.addEventListener("securitypolicyviolation", (e) => capture("error", [`C
 // Recent toasts (what the user saw).
 const toastLog: { text: string; kind: string; time: string }[] = [];
 const origToast = ui.toast.bind(ui);
-ui.toast = (text: string, kind: "info" | "error" = "info") => {
+// Every argument goes on: a toast's action (Undo, #186) must not get lost here.
+ui.toast = (text: string, kind: "info" | "error" = "info", action?: ToastAction) => {
   toastLog.push({ text, kind, time: new Date().toISOString().slice(11, 19) });
   if (toastLog.length > 50) toastLog.shift();
-  origToast(text, kind);
+  origToast(text, kind, action);
 };
 
 // ------------------------------------------------------------------ UI helpers

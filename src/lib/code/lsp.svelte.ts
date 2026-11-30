@@ -181,11 +181,14 @@ export class LspClient {
           typeDefinition: { linkSupport: true },
           documentHighlight: {},
           formatting: {},
+          // #186: prepareRename tells where a rename can start; "default" leaves it to the word at the cursor.
+          rename: { prepareSupport: true, prepareSupportDefaultBehavior: 1 },
           // codeActionsInline: clangd extension – fixes (e.g. "Include <stdio.h>") arrive with the diagnostic.
           publishDiagnostics: { relatedInformation: false, codeActionsInline: true },
           codeAction: { codeActionLiteralSupport: { codeActionKind: { valueSet: ["quickfix", "refactor", "source"] } }, isPreferredSupport: true },
         },
-        workspace: { configuration: true, workspaceFolders: true },
+        // No resourceOperations: a rename never creates, moves or deletes files (#186).
+        workspace: { configuration: true, workspaceFolders: true, workspaceEdit: { documentChanges: true }, didChangeWatchedFiles: { dynamicRegistration: false } },
         window: { workDoneProgress: true },
       },
       initializationOptions: this.initOptions ?? (this.kind === "rust" ? { checkOnSave: true } : undefined),
@@ -455,6 +458,15 @@ export async function saveLspDoc(path: string, text: string) {
   }
   const uri = fileUri(copy ?? path);
   for (const c of clients.values()) c.save(uri, text);
+}
+
+/** Files Omega changed on disk without an editor (a rename, #186): servers re-read them. */
+export function notifyFilesChanged(paths: string[]) {
+  if (!paths.length) return;
+  for (const c of clients.values()) {
+    const mine = paths.filter((p) => p === c.root || p.startsWith(c.root + "/"));
+    if (mine.length) c.notify("workspace/didChangeWatchedFiles", { changes: mine.map((p) => ({ uri: fileUri(p), type: 2 })) });
+  }
 }
 
 const ROOT_MARKERS: Record<ServerKind, string[]> = {
