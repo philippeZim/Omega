@@ -16,6 +16,7 @@ const editor: Section = {
     ["{cmd:lsp.gotoTypeDefinition}", "Go to type definition", "Gehe zu Typdefinition", "Aller à la définition de type"],
     ["{cmd:lsp.findReferences}", "Find all references", "Alle Verwendungen finden", "Trouver toutes les références"],
     ["{cmd:references.next} / {cmd:references.prev}", "Next / previous reference", "Nächste / vorherige Verwendung", "Référence suivante / précédente"],
+    ["{cmd:lsp.rename}", "Rename symbol", "Symbol umbenennen", "Renommer le symbole"],
     ["{cmd:lsp.format}", "Format document", "Dokument formatieren", "Formater le document"],
     [["Hover a symbol", "Maus über Symbol", "Survol d'un symbole"], "Type & documentation", "Typ & Dokumentation", "Type et documentation"],
     ["{cmd:run.run}", "Run", "Ausführen", "Exécuter"],

@@ -1836,3 +1836,28 @@ test("a guest's unsaved text is in the file after the flush a guest Run does", a
   expect(fs.files.get("/p/a.py")).toBe("new old\n");
   expect(share.sharedDocUnsaved("a.py")).toBe(false);
 });
+
+test("a rename on the host changes a file only a guest has open through its shared text (#186)", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const fs = hostFs({ "/p/a.txt": "let foo = 1;\n", "/p/b.txt": "closed\n" });
+    await receive("g1", { t: "doc.open", path: "a.txt" });
+    const { renameHooks } = await import("../code/rename.svelte");
+    const doc = renameHooks.sharedDoc("/p/a.txt")!;
+    expect(doc.text()).toBe("let foo = 1;\n");
+    // Not shared, outside the project, or not hosting: the rename writes the disk instead.
+    expect(renameHooks.sharedDoc("/p/b.txt")).toBeNull();
+    expect(renameHooks.sharedDoc("/elsewhere/a.txt")).toBeNull();
+    doc.replace("let bar = 1;\n");
+    const g = new Y.Doc();
+    expect(guestCopy("a.txt", g)).toBe("let bar = 1;\n");
+    // The host writes it like any background doc, and it isn't counted as the guest's change.
+    await vi.advanceTimersByTimeAsync(800);
+    expect(fs.files.get("/p/a.txt")).toBe("let bar = 1;\n");
+    collab.role = "guest";
+    expect(renameHooks.sharedDoc("/p/a.txt")).toBeNull();
+  } finally {
+    collab.role = "host";
+    vi.useRealTimers();
+  }
+});
