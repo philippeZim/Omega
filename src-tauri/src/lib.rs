@@ -20,6 +20,7 @@ mod power;
 mod instance;
 mod lang_shadow;
 mod windows;
+mod recovery;
 mod cli;
 mod launcher;
 
@@ -148,6 +149,10 @@ pub fn run() {
             windows::window_new,
             windows::window_open_paths,
             windows::window_boot,
+            recovery::recovery_write,
+            recovery::recovery_remove,
+            recovery::recovery_clear,
+            recovery::recovery_list,
             windows::window_labels,
             windows::windows_unsaved,
             windows::window_unsaved_reply,

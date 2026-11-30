@@ -8,6 +8,7 @@ import { handsOverFolder, keepsSession, parseSession, sessionOf, type Session } 
 import type { Mode } from "./modes";
 import { listen } from "./windowEvents";
 import { pruneWindows, unscopedStorage } from "./windowStorage";
+import { restoreRecovery } from "./recovery.svelte";
 
 const KEY = "session";
 
@@ -95,6 +96,8 @@ export async function bootWindow() {
   if (saved) await restoreTabs(saved);
   if (handOver) void invoke("window_open_paths", { root: boot!.root, files: boot!.files }).catch(() => {});
   else for (const f of boot?.files ?? []) await openFile(f);
+  // Unsaved work an unexpected quit left behind comes back on top of the session (#170).
+  await restoreRecovery();
 
   // Saved from here on, so the empty start can't overwrite the session.
   $effect.root(() => {

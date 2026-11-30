@@ -234,11 +234,13 @@ export function getFocusedPane() {
   return focusedPane;
 }
 
-export function createDoc(id: string, content: string) {
+/** `saved`: what is on disk, if the buffer starts out different (a recovered tab, #170). */
+export function createDoc(id: string, content: string, saved?: string) {
   // The state is created lazily with the right extensions on first activation.
   // The BOM is not part of the text (it would show as a special character); save writes it back (eol.ts).
   const state = EditorState.create({ doc: stripBom(content) });
-  docs.set(id, { state, saved: state.doc, cfg: null, collab: null, owner: null });
+  const base = saved === undefined ? state.doc : EditorState.create({ doc: stripBom(saved) }).doc;
+  docs.set(id, { state, saved: base, cfg: null, collab: null, owner: null });
 }
 
 /** Cursor of recently closed files (by path), restored when the file is opened again in this session. */
