@@ -4,6 +4,8 @@
 //! on macOS) and Git on Windows.
 //! Installed tools are recorded in `tools/managed.json` (tool id → folder with its executables);
 //! those folders are appended to the PATH of everything Omega starts (see `env.rs`).
+use crate::checksum::{self, GhSum, Sha256};
+pub use crate::checksum::Source;
 use crate::env;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -75,18 +77,40 @@ fn get_json(url: &str) -> Result<Value, String> {
     serde_json::from_str(&get_text(url)?).map_err(|e| format!("{url}: {e}"))
 }
 
-/// Streams `url` into `out`, emitting `tool-progress`; returns the final URL (after redirects).
-pub fn download(app: &AppHandle, id: &str, url: &str, out: &Path) -> Result<String, String> {
-    download_with(&agent(), app, id, url, out)
+/// Streams `src` into `out`, emitting `tool-progress`, and checks it against its SHA-256 (#175).
+/// A file that doesn't match is deleted and the install stops. Returns the final URL (after redirects).
+pub fn download(app: &AppHandle, id: &str, src: &Source, out: &Path) -> Result<String, String> {
+    download_with(&agent(), app, id, src, out)
 }
 
-fn download_with(agent: &ureq::Agent, app: &AppHandle, id: &str, url: &str, out: &Path) -> Result<String, String> {
+fn download_with(agent: &ureq::Agent, app: &AppHandle, id: &str, src: &Source, out: &Path) -> Result<String, String> {
+    let final_url = fetch_checked(agent, src, out, |done, total| {
+        let _ = app.emit("tool-progress", Progress { id, done, total, stage: "download" });
+    })?;
+    let size = std::fs::metadata(out).map_or(0, |m| m.len());
+    let _ = app.emit("tool-progress", Progress { id, done: size, total: size, stage: "extract" });
+    Ok(final_url)
+}
+
+/// The download and its check, without the app (`progress`: bytes so far, total or 0). On any
+/// error, a mismatch above all, nothing is left at `out`.
+fn fetch_checked(agent: &ureq::Agent, src: &Source, out: &Path, progress: impl FnMut(u64, u64)) -> Result<String, String> {
+    let r = fetch_unchecked_then_compare(agent, src, out, progress);
+    if r.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    r
+}
+
+fn fetch_unchecked_then_compare(agent: &ureq::Agent, src: &Source, out: &Path, mut progress: impl FnMut(u64, u64)) -> Result<String, String> {
     use ureq::ResponseExt;
+    let url = &src.url;
     let resp = agent.get(url).call().map_err(|e| format!("tools:download_failed:{url}: {e}"))?;
     let final_url = resp.get_uri().to_string();
     let total: u64 = resp.headers().get("Content-Length").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
     let mut reader = resp.into_body().into_reader();
     let mut file = std::fs::File::create(out).map_err(|e| e.to_string())?;
+    let mut hash = checksum::Running::new();
     let mut buf = vec![0u8; 256 * 1024];
     let (mut done, mut last) = (0u64, 0u64);
     loop {
@@ -95,13 +119,18 @@ fn download_with(agent: &ureq::Agent, app: &AppHandle, id: &str, url: &str, out:
             break;
         }
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        hash.update(&buf[..n]);
         done += n as u64;
         if done - last > 512 * 1024 {
             last = done;
-            let _ = app.emit("tool-progress", Progress { id, done, total, stage: "download" });
+            progress(done, total);
         }
     }
-    let _ = app.emit("tool-progress", Progress { id, done, total, stage: "extract" });
+    file.sync_all().map_err(|e| e.to_string())?;
+    let got = hash.finish();
+    if got != src.sha256 {
+        return Err(checksum::mismatch(src, &got));
+    }
     Ok(final_url)
 }
 
@@ -181,25 +210,37 @@ fn find_bin(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// First asset of a recent (non-prerelease) GitHub release whose lowercase name matches.
-fn gh_asset(repo: &str, pred: impl Fn(&str) -> bool) -> Result<String, String> {
+/// First asset of a recent (non-prerelease) GitHub release whose lowercase name matches: that
+/// release's file and the SHA-256 GitHub recorded for it.
+pub(crate) fn gh_asset(repo: &str, pred: impl Fn(&str) -> bool) -> Result<Source, String> {
     let releases = get_json(&format!("https://api.github.com/repos/{repo}/releases?per_page=20"))?;
-    pick_asset(&releases, pred).ok_or_else(|| format!("tools:no_asset:{OS}/{} ({repo})", std::env::consts::ARCH))
+    let (release, asset) = pick_asset(&releases, pred).ok_or_else(|| format!("tools:no_asset:{OS}/{} ({repo})", std::env::consts::ARCH))?;
+    gh_source(release, asset, get_text)
 }
 
-/// Download URL of the first asset in a GitHub releases list (skipping drafts and prereleases)
-/// whose lowercase name matches `pred`.
-fn pick_asset(releases: &Value, pred: impl Fn(&str) -> bool) -> Option<String> {
+/// The asset's URL and hash; `fetch` reads a separate checksum file if GitHub has no digest for it.
+fn gh_source(release: &Value, asset: &Value, fetch: impl Fn(&str) -> Result<String, String>) -> Result<Source, String> {
+    let url = asset["browser_download_url"].as_str().ok_or("tools:no_asset:download URL")?;
+    let name = asset["name"].as_str().unwrap_or_default();
+    let sha = match checksum::gh_sum(release, asset) {
+        Some(GhSum::Digest(d)) => Some(d),
+        Some(GhSum::File(sum_url)) => checksum::from_list(&fetch(&sum_url)?, name),
+        None => None,
+    };
+    Ok(Source::new(url, sha.ok_or_else(|| format!("tools:no_checksum:{name}"))?))
+}
+
+/// The first asset in a GitHub releases list (skipping drafts and prereleases) whose lowercase
+/// name matches `pred`, with its release.
+fn pick_asset(releases: &Value, pred: impl Fn(&str) -> bool) -> Option<(&Value, &Value)> {
     for r in releases.as_array().into_iter().flatten() {
         if r["prerelease"].as_bool() == Some(true) || r["draft"].as_bool() == Some(true) {
             continue;
         }
         for a in r["assets"].as_array().into_iter().flatten() {
             let name = a["name"].as_str().unwrap_or_default().to_lowercase();
-            if pred(&name) {
-                if let Some(u) = a["browser_download_url"].as_str() {
-                    return Some(u.to_string());
-                }
+            if pred(&name) && a["browser_download_url"].is_string() {
+                return Some((r, a));
             }
         }
     }
@@ -213,7 +254,7 @@ fn not_sig(n: &str) -> bool {
 // ------------------------------------------------------------------ tool table
 
 struct Plan {
-    url: String,
+    src: Source,
     /// Executable that identifies the bin folder.
     exe: &'static str,
 }
@@ -229,7 +270,8 @@ fn plan(id: &str) -> Result<Plan, String> {
                 _ => format!("{arch}-unknown-linux-gnu"),
             };
             let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
-            Plan { url: format!("https://github.com/astral-sh/uv/releases/latest/download/uv-{triple}.{ext}"), exe: "uv" }
+            let file = format!("uv-{triple}.{ext}");
+            Plan { src: gh_asset("astral-sh/uv", |n| n == file)?, exe: "uv" }
         }
         "tectonic" => {
             let triple = match OS {
@@ -237,8 +279,8 @@ fn plan(id: &str) -> Result<Plan, String> {
                 "macos" => format!("{arch}-apple-darwin"),
                 _ => format!("{arch}-unknown-linux-musl"),
             };
-            let url = gh_asset("tectonic-typesetting/tectonic", |n| n.starts_with("tectonic-") && n.contains(&triple) && (n.ends_with(".tar.gz") || n.ends_with(".zip")))?;
-            Plan { url, exe: "tectonic" }
+            let src = gh_asset("tectonic-typesetting/tectonic", |n| n.starts_with("tectonic-") && n.contains(&triple) && (n.ends_with(".tar.gz") || n.ends_with(".zip")))?;
+            Plan { src, exe: "tectonic" }
         }
         "node" => {
             let index = get_json("https://nodejs.org/dist/index.json")?;
@@ -253,13 +295,16 @@ fn plan(id: &str) -> Result<Plan, String> {
                 "macos" => (format!("darwin-{x}"), "tar.gz"),
                 _ => (format!("linux-{x}"), "tar.gz"),
             };
-            Plan { url: format!("https://nodejs.org/dist/{v}/node-{v}-{plat}.{ext}"), exe: "node" }
+            let file = format!("node-{v}-{plat}.{ext}");
+            let sums = get_text(&format!("https://nodejs.org/dist/{v}/SHASUMS256.txt"))?;
+            let sha = checksum::from_list(&sums, &file).ok_or_else(|| format!("tools:no_checksum:{file}"))?;
+            Plan { src: Source::new(format!("https://nodejs.org/dist/{v}/{file}"), sha), exe: "node" }
         }
         "pnpm" => {
             let os = match OS { "windows" => "win", "macos" => "macos", _ => "linux" };
             let prefix = format!("pnpm-{os}-{x}");
-            let url = gh_asset("pnpm/pnpm", |n| n.starts_with(&prefix) && not_sig(n) && !n.contains("musl"))?;
-            Plan { url, exe: "pnpm" }
+            let src = gh_asset("pnpm/pnpm", |n| n.starts_with(&prefix) && not_sig(n) && !n.contains("musl"))?;
+            Plan { src, exe: "pnpm" }
         }
         "cmake" => {
             let suffix = match OS {
@@ -267,8 +312,8 @@ fn plan(id: &str) -> Result<Plan, String> {
                 "macos" => "macos-universal.tar.gz",
                 _ => if ARM { "linux-aarch64.tar.gz" } else { "linux-x86_64.tar.gz" },
             };
-            let url = gh_asset("Kitware/CMake", |n| n.starts_with("cmake-") && n.ends_with(suffix) && !n.contains("-rc"))?;
-            Plan { url, exe: "cmake" }
+            let src = gh_asset("Kitware/CMake", |n| n.starts_with("cmake-") && n.ends_with(suffix) && !n.contains("-rc"))?;
+            Plan { src, exe: "cmake" }
         }
         "ninja" => {
             let file = match OS {
@@ -276,41 +321,67 @@ fn plan(id: &str) -> Result<Plan, String> {
                 "macos" => "ninja-mac.zip",
                 _ => if ARM { "ninja-linux-aarch64.zip" } else { "ninja-linux.zip" },
             };
-            Plan { url: format!("https://github.com/ninja-build/ninja/releases/latest/download/{file}"), exe: "ninja" }
+            Plan { src: gh_asset("ninja-build/ninja", |n| n == file)?, exe: "ninja" }
         }
         "clangd" => {
             let os = match OS { "windows" => "windows", "macos" => "mac", _ => "linux" };
             let prefix = format!("clangd-{os}-");
-            let url = gh_asset("clangd/clangd", |n| n.starts_with(&prefix) && n.ends_with(".zip"))?;
-            Plan { url, exe: "clangd" }
+            let src = gh_asset("clangd/clangd", |n| n.starts_with(&prefix) && n.ends_with(".zip"))?;
+            Plan { src, exe: "clangd" }
         }
         "jdk" => {
             let os = match OS { "windows" => "windows", "macos" => "mac", _ => "linux" };
             let a = if ARM { "aarch64" } else { "x64" };
-            Plan { url: format!("https://api.adoptium.net/v3/binary/latest/{}/ga/{os}/{a}/jdk/hotspot/normal/eclipse", crate::jdtls::MIN_JAVA), exe: "java" }
+            Plan { src: adoptium_source(&get_json(&adoptium_query(os, a))?)?, exe: "java" }
         }
         "gradle" => {
             let v = get_json("https://services.gradle.org/versions/current")?;
-            let url = v["downloadUrl"].as_str().ok_or("tools:no_version:Gradle")?.to_string();
-            Plan { url, exe: "gradle" }
+            Plan { src: gradle_source(&v, get_text)?, exe: "gradle" }
         }
         "sbt" => {
             // The official runner: it starts whichever sbt a project's build.properties asks for.
-            let url = gh_asset("sbt/sbt", |n| n.starts_with("sbt-") && n.ends_with(if cfg!(windows) { ".zip" } else { ".tgz" }))?;
-            Plan { url, exe: if cfg!(windows) { "sbt.bat" } else { "sbt" } }
+            let src = gh_asset("sbt/sbt", |n| n.starts_with("sbt-") && n.ends_with(if cfg!(windows) { ".zip" } else { ".tgz" }))?;
+            Plan { src, exe: if cfg!(windows) { "sbt.bat" } else { "sbt" } }
         }
         "git" if cfg!(windows) => {
             let suffix = if ARM { "-arm64.zip" } else { "-64-bit.zip" };
-            let url = gh_asset("git-for-windows/git", |n| n.starts_with("mingit-") && n.ends_with(suffix) && !n.contains("busybox"))?;
-            Plan { url, exe: "git" }
+            let src = gh_asset("git-for-windows/git", |n| n.starts_with("mingit-") && n.ends_with(suffix) && !n.contains("busybox"))?;
+            Plan { src, exe: "git" }
         }
         "cc" if cfg!(windows) => {
             let suffix = if ARM { "ucrt-aarch64.zip" } else { "ucrt-x86_64.zip" };
-            let url = gh_asset("mstorsjo/llvm-mingw", |n| n.starts_with("llvm-mingw-") && n.ends_with(suffix))?;
-            Plan { url, exe: "clang" }
+            let src = gh_asset("mstorsjo/llvm-mingw", |n| n.starts_with("llvm-mingw-") && n.ends_with(suffix))?;
+            Plan { src, exe: "clang" }
         }
         _ => return Err(format!("tools:unsupported:{id}")),
     })
+}
+
+/// Adoptium's newest JDK build of the Java the pinned jdtls needs.
+fn adoptium_query(os: &str, arch: &str) -> String {
+    format!("https://api.adoptium.net/v3/assets/latest/{}/hotspot?architecture={arch}&image_type=jdk&os={os}&vendor=eclipse", crate::jdtls::MIN_JAVA)
+}
+
+/// The JDK build Adoptium's API names, with the checksum it states for it.
+fn adoptium_source(assets: &Value) -> Result<Source, String> {
+    let p = &assets[0]["binary"]["package"];
+    let url = p["link"].as_str().ok_or("tools:no_version:JDK")?;
+    let sha = p["checksum"].as_str().and_then(Sha256::parse).ok_or_else(|| format!("tools:no_checksum:{}", p["name"].as_str().unwrap_or("JDK")))?;
+    Ok(Source::new(url, sha))
+}
+
+/// Gradle's current release from `versions/current`: its checksum, or the one behind `checksumUrl`.
+fn gradle_source(v: &Value, fetch: impl Fn(&str) -> Result<String, String>) -> Result<Source, String> {
+    let url = v["downloadUrl"].as_str().ok_or("tools:no_version:Gradle")?;
+    let file = url.rsplit('/').next().unwrap_or(url);
+    let sha = match v["checksum"].as_str().and_then(Sha256::parse) {
+        Some(s) => Some(s),
+        None => match v["checksumUrl"].as_str() {
+            Some(u) => checksum::from_list(&fetch(u)?, file),
+            None => None,
+        },
+    };
+    Ok(Source::new(url, sha.ok_or_else(|| format!("tools:no_checksum:{file}"))?))
 }
 
 /// Which tool ids can be installed automatically on this OS.
@@ -365,7 +436,7 @@ fn install(app: &AppHandle, id: &str) -> Result<String, String> {
     let p = plan(id)?;
     let tools = env::tools_dir();
     let tmp = tools.join(format!(".{id}.download"));
-    let final_url = download(app, id, &p.url, &tmp)?;
+    let final_url = download(app, id, &p.src, &tmp)?;
     let dest = tools.join(id);
     let res = unpack_and_swap(&tmp, &final_url, &dest, &exe_name(p.exe), |fresh| {
         let bin = find_bin(fresh, p.exe).ok_or_else(|| format!("tools:bin_missing:{}", p.exe))?;
@@ -391,7 +462,7 @@ fn install_rust(app: &AppHandle) -> Result<String, String> {
         (_, true) => "aarch64-unknown-linux-gnu",
     };
     let exe = env::tools_dir().join(exe_name("rustup-init"));
-    download(app, "rust", &format!("https://static.rust-lang.org/rustup/dist/{triple}/{}", exe_name("rustup-init")), &exe)?;
+    download(app, "rust", &rustup_source(triple, get_text)?, &exe)?;
     make_executable(&exe);
     let _ = app.emit("tool-progress", Progress { id: "rust", done: 0, total: 0, stage: "install" });
     let mut c = env::command(&exe);
@@ -410,9 +481,23 @@ fn install_rust(app: &AppHandle) -> Result<String, String> {
     Ok(env::norm(bin))
 }
 
-/// Download URLs of the two native launchers of the Scala toolchain for this platform. There is
-/// no Windows ARM build; the x86-64 one runs there under emulation.
-fn scala_urls(os: &str, arm: bool) -> [(&'static str, String); 2] {
+/// The current stable rustup-init (its version pinned for this install) and its published SHA-256.
+fn rustup_source(triple: &str, fetch: impl Fn(&str) -> Result<String, String>) -> Result<Source, String> {
+    let toml = fetch("https://static.rust-lang.org/rustup/release-stable.toml")?;
+    let version = toml
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("version")?.trim().strip_prefix('=').map(|v| v.trim().trim_matches(['\'', '"']).to_string()))
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .ok_or("tools:no_version:rustup")?;
+    let file = exe_name("rustup-init");
+    let url = format!("https://static.rust-lang.org/rustup/archive/{version}/{triple}/{file}");
+    let sha = checksum::from_list(&fetch(&format!("{url}.sha256"))?, &file).ok_or_else(|| format!("tools:no_checksum:{file}"))?;
+    Ok(Source::new(url, sha))
+}
+
+/// The two native launchers of the Scala toolchain for this platform: (name, GitHub repo, release
+/// asset). There is no Windows ARM build; the x86-64 one runs there under emulation.
+fn scala_assets(os: &str, arm: bool) -> [(&'static str, &'static str, String); 2] {
     let (triple, ext) = match (os, arm) {
         ("windows", _) => ("x86_64-pc-win32", "zip"),
         ("macos", false) => ("x86_64-apple-darwin", "gz"),
@@ -420,10 +505,12 @@ fn scala_urls(os: &str, arm: bool) -> [(&'static str, String); 2] {
         (_, false) => ("x86_64-pc-linux", "gz"),
         (_, true) => ("aarch64-pc-linux", "gz"),
     };
-    [
-        ("scala-cli", format!("https://github.com/VirtusLab/scala-cli/releases/latest/download/scala-cli-{triple}.{ext}")),
-        ("cs", format!("https://github.com/coursier/launchers/raw/master/cs-{triple}.{ext}")),
-    ]
+    [("scala-cli", "VirtusLab/scala-cli", format!("scala-cli-{triple}.{ext}")), ("cs", "coursier/coursier", format!("cs-{triple}.{ext}"))]
+}
+
+/// A Scala launcher's current release asset and its hash.
+fn scala_source(repo: &str, asset: &str) -> Result<Source, String> {
+    gh_asset(repo, |n| n == asset)
 }
 
 /// Writes the content of a gzip'ed single file (not a tar) to `out` as an executable.
@@ -436,9 +523,10 @@ fn gunzip_exe(archive: &Path, out: &Path) -> Result<(), String> {
 }
 
 /// Downloads one native launcher into `dir` (directly in it, whatever the archive's layout).
-fn fetch_launcher(app: &AppHandle, progress: &str, name: &str, url: &str, dir: &Path) -> Result<(), String> {
+fn fetch_launcher(app: &AppHandle, progress: &str, name: &str, src: &Source, dir: &Path) -> Result<(), String> {
     let tmp = env::tools_dir().join(format!(".{name}.download"));
-    let r = download(app, progress, url, &tmp).and_then(|_| if url.ends_with(".gz") { gunzip_exe(&tmp, &dir.join(exe_name(name))) } else { unpack(&tmp, url, dir, &exe_name(name)) });
+    let gz = src.file_name().ends_with(".gz");
+    let r = download(app, progress, src, &tmp).and_then(|_| if gz { gunzip_exe(&tmp, &dir.join(exe_name(name))) } else { unpack(&tmp, &src.url, dir, &exe_name(name)) });
     let _ = std::fs::remove_file(&tmp);
     r?;
     let bin = find_bin(dir, name).ok_or_else(|| format!("tools:bin_missing:{name}"))?;
@@ -454,7 +542,7 @@ fn install_scala(app: &AppHandle) -> Result<String, String> {
     let staging = tools.join(".scala.new");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    if let Err(e) = scala_urls(OS, ARM).iter().try_for_each(|(name, url)| fetch_launcher(app, "scala", name, url, &staging)) {
+    if let Err(e) = scala_assets(OS, ARM).iter().try_for_each(|(name, repo, asset)| fetch_launcher(app, "scala", name, &scala_source(repo, asset)?, &staging)) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
@@ -519,8 +607,8 @@ pub fn install_metals(app: &AppHandle) -> Result<String, String> {
     } else if let Some(p) = env::which("cs").filter(|p| is_coursier(p)) {
         p
     } else {
-        let [_, (name, url)] = scala_urls(OS, ARM);
-        fetch_launcher(app, "lsp-scala", name, &url, &staging)?;
+        let [_, (name, repo, asset)] = scala_assets(OS, ARM);
+        fetch_launcher(app, "lsp-scala", name, &scala_source(repo, &asset)?, &staging)?;
         staging.join(exe_name(name))
     };
     let mut c = env::command(&cs);
@@ -687,21 +775,6 @@ fn write_mojo_launchers() -> Result<(), String> {
     Ok(())
 }
 
-pub fn sha256_hex(path: &Path) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn fetch_pixi(app: &AppHandle, progress: &str) -> Result<(), String> {
     let (target, sum) = pixi_asset(OS, ARM).ok_or_else(|| "tools:mojo_unsupported:pixi".to_string())?;
     let url = format!("https://github.com/prefix-dev/pixi/releases/download/v{PIXI_VERSION}/pixi-{target}.tar.gz");
@@ -713,12 +786,7 @@ fn fetch_pixi(app: &AppHandle, progress: &str) -> Result<(), String> {
         .timeout_per_read(Some(std::time::Duration::from_secs(60)))
         .build()
         .new_agent();
-    let result = download_with(&stalls, app, progress, &url, &tmp).and_then(|_| {
-        if sha256_hex(&tmp)? != sum {
-            return Err("tools:mojo_failed:pixi checksum mismatch".to_string());
-        }
-        unpack(&tmp, "pixi.tar.gz", &mojo_dir().join("pixi"), "pixi")
-    });
+    let result = download_with(&stalls, app, progress, &Source::pinned(url, sum), &tmp).and_then(|_| unpack(&tmp, "pixi.tar.gz", &mojo_dir().join("pixi"), "pixi"));
     let _ = std::fs::remove_file(&tmp);
     result?;
     make_executable(&pixi_exe());
@@ -1057,9 +1125,9 @@ fn install_ocaml(app: &AppHandle) -> Result<String, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if !opam_exe().is_file() {
         let suffix = opam_asset_suffix(OS, ARM);
-        let url = gh_asset("ocaml/opam", |n| n.starts_with("opam-") && n.ends_with(&suffix))?;
+        let src = gh_asset("ocaml/opam", |n| n.starts_with("opam-") && n.ends_with(&suffix))?;
         let tmp = dir.join(".opam.download");
-        download(app, "ocaml", &url, &tmp)?;
+        download(app, "ocaml", &src, &tmp)?;
         make_executable(&tmp);
         std::fs::rename(&tmp, opam_exe()).map_err(|e| e.to_string())?;
     }
@@ -1416,8 +1484,8 @@ mod tests {
     }
 
     #[test]
-    fn scala_urls_per_platform() {
-        let urls = |os, arm| scala_urls(os, arm).map(|(_, u)| u.rsplit('/').next().unwrap().to_string());
+    fn scala_assets_per_platform() {
+        let urls = |os, arm| scala_assets(os, arm).map(|(_, _, a)| a);
         assert_eq!(urls("linux", false), ["scala-cli-x86_64-pc-linux.gz", "cs-x86_64-pc-linux.gz"]);
         assert_eq!(urls("linux", true), ["scala-cli-aarch64-pc-linux.gz", "cs-aarch64-pc-linux.gz"]);
         assert_eq!(urls("macos", true), ["scala-cli-aarch64-apple-darwin.gz", "cs-aarch64-apple-darwin.gz"]);
@@ -1580,10 +1648,11 @@ mod tests {
             { "assets": [ { "name": "tool-linux.tar.gz", "browser_download_url": "https://older" } ] }
         ]);
         let pred = |n: &str| n.starts_with("tool-linux") && n.ends_with(".tar.gz");
-        assert_eq!(pick_asset(&v, pred).as_deref(), Some("https://stable"));
-        assert_eq!(pick_asset(&v, |n| n.contains("windows")), None);
-        assert_eq!(pick_asset(&serde_json::json!({"message": "rate limited"}), pred), None);
-        assert_eq!(pick_asset(&serde_json::json!([]), pred), None);
+        let url = |v: &Value, p: &dyn Fn(&str) -> bool| pick_asset(v, p).map(|(_, a)| a["browser_download_url"].as_str().unwrap().to_string());
+        assert_eq!(url(&v, &pred).as_deref(), Some("https://stable"));
+        assert_eq!(url(&v, &|n: &str| n.contains("windows")), None);
+        assert_eq!(url(&serde_json::json!({"message": "rate limited"}), &pred), None);
+        assert_eq!(url(&serde_json::json!([]), &pred), None);
     }
 
     fn gz_with(dir: &Path, file: &str, text: &str) -> PathBuf {
@@ -1628,12 +1697,7 @@ mod tests {
     /// Ids whose plan is built without network requests (the others query GitHub/nodejs.org/gradle.org).
     #[test]
     fn plan_offline_ids() {
-        for id in ["uv", "ninja", "jdk"] {
-            let p = plan(id).unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert!(p.url.starts_with("https://"), "{id}: {}", p.url);
-            assert!(!p.exe.is_empty());
-        }
-        assert!(plan("jdk").unwrap().url.contains("/latest/25/"), "the JDK must be able to run the pinned jdtls");
+        assert!(adoptium_query("linux", "x64").contains("/latest/25/"), "the JDK must be able to run the pinned jdtls");
         assert!(plan("nonexistent").is_err());
         assert!(tool_installable().contains(&"rust"));
         // rust is installed through rustup-init, not plan().
@@ -1649,8 +1713,7 @@ mod tests {
             let p = plan(id).unwrap();
             let tmp = root.join(format!(".{id}.dl"));
             std::fs::create_dir_all(&root).unwrap();
-            let mut resp = agent().get(&p.url).call().unwrap().into_body().into_reader();
-            std::io::copy(&mut resp, &mut std::fs::File::create(&tmp).unwrap()).unwrap();
+            fetch_checked(&agent(), &p.src, &tmp, |_, _| {}).unwrap_or_else(|e| panic!("{id}: {e}"));
             let dest = root.join(id);
             unpack(&tmp, "", &dest, &exe_name(p.exe)).unwrap();
             let bin = find_bin(&dest, p.exe).unwrap_or_else(|| panic!("{id}: binary not found"));
@@ -1660,5 +1723,145 @@ mod tests {
             println!("{id}: {}", String::from_utf8_lossy(&out.stdout).trim());
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ------------------------------------------------------------------ verified downloads (#175)
+
+    const SUM_A: &str = "6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae";
+    const HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    /// Serves `body` over HTTP on localhost for `n` requests; returns the URL.
+    fn serve(body: &'static [u8], n: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(n) {
+                let mut s = stream.unwrap();
+                let mut req = [0u8; 2048];
+                let _ = s.read(&mut req);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        format!("http://127.0.0.1:{port}/tool-1.0.tar.gz")
+    }
+
+    #[test]
+    fn a_download_that_matches_its_checksum_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("dl");
+        let url = serve(b"hello", 1);
+        let mut seen = 0;
+        fetch_checked(&agent(), &Source::pinned(url, HELLO), &out, |d, _| seen = d).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+        let _ = seen;
+    }
+
+    #[test]
+    fn a_download_with_another_checksum_is_deleted_and_stops_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("dl");
+        let url = serve(b"tampered", 1);
+        let err = fetch_checked(&agent(), &Source::pinned(url, HELLO), &out, |_, _| {}).unwrap_err();
+        assert!(err.starts_with("tools:checksum_mismatch:tool-1.0.tar.gz"), "{err}");
+        assert!(err.contains(HELLO), "{err}");
+        assert!(!out.exists(), "nothing unverified may stay behind");
+    }
+
+    #[test]
+    fn a_failed_download_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("dl");
+        std::fs::write(&out, "older").unwrap();
+        // Nothing listens on this port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let err = fetch_checked(&agent(), &Source::pinned(format!("http://127.0.0.1:{port}/x"), HELLO), &out, |_, _| {}).unwrap_err();
+        assert!(err.starts_with("tools:download_failed:"), "{err}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn a_github_asset_brings_its_digest_or_its_checksum_file() {
+        let release = serde_json::json!({ "assets": [
+            { "name": "tool.tar.gz", "digest": format!("sha256:{SUM_A}"), "browser_download_url": "https://gh/tool.tar.gz" },
+            { "name": "old.zip", "digest": null, "browser_download_url": "https://gh/old.zip" },
+            { "name": "old.zip.sha256", "browser_download_url": "https://gh/old.zip.sha256" },
+            { "name": "bare.zip", "browser_download_url": "https://gh/bare.zip" },
+        ]});
+        let a = release["assets"].as_array().unwrap();
+        let no_fetch = |_: &str| -> Result<String, String> { panic!("no checksum file needed") };
+        assert_eq!(gh_source(&release, &a[0], no_fetch).unwrap(), Source::pinned("https://gh/tool.tar.gz", SUM_A));
+        let file = |u: &str| if u == "https://gh/old.zip.sha256" { Ok(format!("{SUM_A}  old.zip\n")) } else { Err(u.to_string()) };
+        assert_eq!(gh_source(&release, &a[1], file).unwrap(), Source::pinned("https://gh/old.zip", SUM_A));
+        // A checksum file for another name doesn't count.
+        let wrong = |_: &str| Ok(format!("{SUM_A}  other.zip\n{SUM_A}  more.zip\n"));
+        assert_eq!(gh_source(&release, &a[1], wrong).unwrap_err(), "tools:no_checksum:old.zip");
+        assert_eq!(gh_source(&release, &a[3], no_fetch).unwrap_err(), "tools:no_checksum:bare.zip");
+    }
+
+    #[test]
+    fn adoptium_and_gradle_state_their_checksums() {
+        let jdk = serde_json::json!([{ "binary": { "package": { "name": "jdk.tar.gz", "link": "https://gh/jdk.tar.gz", "checksum": SUM_A } } }]);
+        assert_eq!(adoptium_source(&jdk).unwrap(), Source::pinned("https://gh/jdk.tar.gz", SUM_A));
+        let no_sum = serde_json::json!([{ "binary": { "package": { "name": "jdk.tar.gz", "link": "https://gh/jdk.tar.gz" } } }]);
+        assert_eq!(adoptium_source(&no_sum).unwrap_err(), "tools:no_checksum:jdk.tar.gz");
+
+        let url = "https://services.gradle.org/distributions/gradle-9.9.3-bin.zip";
+        let never = |_: &str| -> Result<String, String> { panic!("checksum is inline") };
+        let inline = serde_json::json!({ "downloadUrl": url, "checksum": SUM_A });
+        assert_eq!(gradle_source(&inline, never).unwrap(), Source::pinned(url, SUM_A));
+        let linked = serde_json::json!({ "downloadUrl": url, "checksumUrl": format!("{url}.sha256") });
+        assert_eq!(gradle_source(&linked, |_| Ok(SUM_A.to_string())).unwrap(), Source::pinned(url, SUM_A));
+        let none = serde_json::json!({ "downloadUrl": url });
+        assert_eq!(gradle_source(&none, never).unwrap_err(), "tools:no_checksum:gradle-9.9.3-bin.zip");
+    }
+
+    #[test]
+    fn rustup_init_is_pinned_to_the_stable_version_with_its_checksum() {
+        let fetch = |u: &str| match u {
+            "https://static.rust-lang.org/rustup/release-stable.toml" => Ok("schema-version = '1'\nversion = '1.29.3'\n".to_string()),
+            u if u.ends_with("/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init.sha256") => Ok(format!("{SUM_A} *./rustup-init\n")),
+            _ => Err(format!("unexpected {u}")),
+        };
+        let s = rustup_source("x86_64-unknown-linux-gnu", fetch);
+        if cfg!(windows) {
+            return; // rustup-init.exe: same path, other file name
+        }
+        assert_eq!(s.unwrap(), Source::pinned("https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init", SUM_A));
+        let odd = |u: &str| if u.ends_with(".toml") { Ok("version = '../../x'\n".to_string()) } else { Err(u.to_string()) };
+        assert_eq!(rustup_source("x86_64-unknown-linux-gnu", odd).unwrap_err(), "tools:no_version:rustup");
+    }
+
+    /// Network test (`cargo test every_download_has_a_checksum -- --ignored`): every managed
+    /// download for this platform resolves to a pinned file with a published SHA-256.
+    #[test]
+    #[ignore]
+    fn every_download_has_a_checksum() {
+        let mut ids: Vec<&str> = tool_installable().into_iter().filter(|id| !["rust", "scala", "ocaml", "mojo", "go", "git", "cc"].contains(id)).collect();
+        if cfg!(windows) {
+            ids.extend(["git", "cc"]);
+        }
+        for id in ids {
+            let p = plan(id).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(!p.src.url.contains("/latest/"), "{id}: not pinned: {}", p.src.url);
+            println!("{id}: {} {}", p.src.url, p.src.sha256.hex());
+        }
+        let r = rustup_source("x86_64-unknown-linux-gnu", get_text).unwrap();
+        println!("rustup: {} {}", r.url, r.sha256.hex());
+        for (name, repo, asset) in scala_assets(OS, ARM) {
+            let s = scala_source(repo, &asset).unwrap_or_else(|e| panic!("{name}: {e}"));
+            println!("{name}: {} {}", s.url, s.sha256.hex());
+        }
+        for (repo, pred) in [("vadimcn/codelldb", "codelldb-linux-x64.vsix"), ("ocaml/opam", "opam-")] {
+            let s = gh_asset(repo, |n| n.starts_with(pred)).unwrap_or_else(|e| panic!("{repo}: {e}"));
+            println!("{repo}: {} {}", s.url, s.sha256.hex());
+        }
+        let js = gh_asset("microsoft/vscode-js-debug", |n| n.starts_with("js-debug-dap-") && n.ends_with(".tar.gz")).unwrap();
+        println!("js-debug: {} {}", js.url, js.sha256.hex());
+        // The pinned ones still match what their servers deliver.
+        let dir = tempfile::tempdir().unwrap();
+        fetch_checked(&agent(), &crate::jdtls::java_debug_source(), &dir.path().join("jd.jar"), |_, _| {}).unwrap();
     }
 }

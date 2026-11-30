@@ -1,4 +1,5 @@
 mod asset;
+mod checksum;
 mod fs;
 mod clipfiles;
 mod spell;

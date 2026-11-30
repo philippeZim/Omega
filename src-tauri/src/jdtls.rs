@@ -9,6 +9,16 @@ use tauri::AppHandle;
 pub const VERSION: &str = "1.63.0";
 const BUILD: &str = "202610191322";
 const SHA256: &str = "b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4";
+/// The Java debug plugin loaded into this jdtls. Maven Central has only SHA-1 and MD5 for it, so
+/// Omega pins the version with its SHA-256 (checked against Maven's SHA-1 when it was pinned).
+pub const JAVA_DEBUG_VERSION: &str = "0.53.1";
+const JAVA_DEBUG_SHA256: &str = "4f4778d452a6a0665536f43ce4e32403a24be6593336b80dc85a322912859e24";
+
+pub fn java_debug_source() -> crate::tools::Source {
+    let v = JAVA_DEBUG_VERSION;
+    crate::tools::Source::pinned(format!("https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/{v}/com.microsoft.java.debug.plugin-{v}.jar"), JAVA_DEBUG_SHA256)
+}
+
 /// The Java this jdtls needs (`osgi.ee` of its JDT bundles), and the JDK Omega installs.
 pub const MIN_JAVA: u32 = 25;
 
@@ -113,10 +123,7 @@ pub fn install(app: &AppHandle, dir: &Path) -> Result<String, String> {
     }
     let replacing = target.exists();
     let archive = dir.join(".jdtls.tar.gz");
-    let r = crate::tools::download(app, "jdtls", &url(), &archive).and_then(|_| {
-        if crate::tools::sha256_hex(&archive)? != SHA256 {
-            return Err("tools:download_aborted:jdtls checksum mismatch".to_string());
-        }
+    let r = crate::tools::download(app, "jdtls", &crate::tools::Source::pinned(url(), SHA256), &archive).and_then(|_| {
         crate::tools::unpack_and_swap(&archive, "jdtls.tar.gz", &target, "", |fresh| {
             if complete(fresh) { Ok(()) } else { Err("tools:unpack_failed:jdtls is incomplete".to_string()) }
         })

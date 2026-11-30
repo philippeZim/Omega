@@ -560,10 +560,7 @@ fn latest(id: &str) -> Result<Option<String>, String> {
         "debug:codelldb" => gh_latest("vadimcn/codelldb")?,
         "debug:debugpy" => json("https://pypi.org/pypi/debugpy/json")?["info"]["version"].as_str().map(String::from).ok_or("installs:no_version:debugpy")?,
         "debug:jsdebug" => gh_latest("microsoft/vscode-js-debug")?,
-        "debug:javadebug" => {
-            let meta = crate::tools::http_text("https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/maven-metadata.xml")?;
-            meta.split("<release>").nth(1).and_then(|s| s.split("</release>").next()).map(String::from).ok_or("installs:no_version:java-debug")?
-        }
+        "debug:javadebug" => crate::jdtls::JAVA_DEBUG_VERSION.to_string(), // pinned: see jdtls.rs
         _ => return Ok(None),
     };
     Ok(Some(v))

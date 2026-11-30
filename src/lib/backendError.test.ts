@@ -9,6 +9,9 @@ describe("backendErrorText (#99)", () => {
     expect(backendErrorText("installs:not_ours:Rust")).toBe("Rust was not installed by Omega");
     expect(backendErrorText("tools:download_failed:https://x/y.zip: 404")).toBe("Download failed (https://x/y.zip: 404)");
     expect(backendErrorText("proc:not_connected")).toBe("Not connected");
+    // #175: a download that isn't what its publisher released.
+    expect(backendErrorText("tools:checksum_mismatch:uv.tar.gz (expected aa, got bb)")).toBe("The download doesn't match its published checksum. It was deleted and nothing was installed (uv.tar.gz (expected aa, got bb)).");
+    expect(backendErrorText("tools:no_checksum:bare.zip")).toBe("bare.zip has no published checksum, so it isn't installed.");
     expect(backendErrorText(new Error("proc:not_found:Python"))).toBe("Python not found");
     setLocale("de");
     expect(backendErrorText("proc:not_connected")).toBe("Verbindung besteht nicht");
