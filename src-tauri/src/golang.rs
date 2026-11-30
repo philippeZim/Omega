@@ -1,7 +1,8 @@
 //! Go in Omega's tools folder: the official toolchain archive (checksum verified), gopls and Delve.
 //! Everything Go writes for them stays in `tools/go-home`, so a user's own `~/go` is never touched.
 //! No admin rights and no shell profile edits.
-use super::{download, exe_name, get_json, get_text, record, sha256_hex, tail_chars, unpack, Progress, ARM, OS};
+use super::{download, exe_name, get_json, get_text, record, tail_chars, unpack, Progress, Source, ARM, OS};
+use crate::checksum::Sha256;
 #[cfg(unix)]
 use super::make_executable;
 use crate::env;
@@ -165,18 +166,14 @@ fn go_platform(os: &str, arm: bool) -> (&'static str, &'static str) {
 }
 
 /// The newest stable release's archive for this platform: (file name, sha256).
-fn pick_release(releases: &Value, os: &str, arch: &str) -> Option<(String, String)> {
+fn pick_release(releases: &Value, os: &str, arch: &str) -> Option<(String, Sha256)> {
     let release = releases.as_array()?.iter().find(|r| r["stable"].as_bool() == Some(true))?;
     let file = release["files"].as_array()?.iter().find(|f| f["os"] == os && f["arch"] == arch && f["kind"] == "archive")?;
     let name = file["filename"].as_str()?;
-    let sum = file["sha256"].as_str()?;
     // The name goes into a URL and the hash is what everything else rests on.
+    let sum = Sha256::parse(file["sha256"].as_str()?)?;
     let safe = name.starts_with("go") && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    (safe && sum.len() == 64 && sum.chars().all(|c| c.is_ascii_hexdigit())).then(|| (name.to_string(), sum.to_lowercase()))
-}
-
-fn checksum_matches(file: &Path, expected: &str) -> Result<bool, String> {
-    Ok(sha256_hex(file)?.eq_ignore_ascii_case(expected))
+    safe.then(|| (name.to_string(), sum))
 }
 
 /// `go.env` of Omega's Go. A key's first line wins there, so the shipped defaults are replaced.
@@ -369,10 +366,8 @@ pub fn install_go(app: &AppHandle) -> Result<String, String> {
     let archive = tools.join(".go.download");
     let fresh = tools.join(".go.new");
     let result = (|| {
-        download(app, "go", &format!("https://go.dev/dl/{name}"), &archive)?;
-        if !checksum_matches(&archive, &sum)? {
-            return Err(format!("tools:go_failed:checksum mismatch for {name}"));
-        }
+        // The SHA-256 comes with the release list; download() stops on a mismatch.
+        download(app, "go", &Source::new(format!("https://go.dev/dl/{name}"), sum.clone()), &archive)?;
         remove_tree(&fresh)?;
         unpack(&archive, &name, &fresh, "")?;
         let env_file = fresh.join("go").join("go.env");
@@ -522,15 +517,6 @@ mod tests {
         let file = |name: &str, sum: &str| json!([{ "stable": true, "files": [{ "filename": name, "os": "linux", "arch": "amd64", "kind": "archive", "sha256": sum }] }]);
         assert!(pick_release(&file("go1.tar.gz", "abc"), "linux", "amd64").is_none());
         assert!(pick_release(&file("../evil.tar.gz", &"a".repeat(64)), "linux", "amd64").is_none());
-    }
-
-    #[test]
-    fn a_wrong_checksum_is_detected() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("a");
-        std::fs::write(&f, "hello").unwrap();
-        assert!(checksum_matches(&f, "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824").unwrap());
-        assert!(!checksum_matches(&f, &"0".repeat(64)).unwrap());
     }
 
     #[test]

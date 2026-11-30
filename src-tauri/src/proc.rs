@@ -537,7 +537,9 @@ pub async fn install_debugger(app: AppHandle, kind: String) -> Result<String, St
                 _ => "linux-x64",
             };
             let vsix = dir.join(".codelldb.vsix");
-            crate::tools::download(&app, "codelldb", &format!("https://github.com/vadimcn/codelldb/releases/latest/download/codelldb-{plat}.vsix"), &vsix)?;
+            let file = format!("codelldb-{plat}.vsix");
+            let src = crate::tools::gh_asset("vadimcn/codelldb", |n| n == file)?;
+            crate::tools::download(&app, "codelldb", &src, &vsix)?;
             let target = dir.join("codelldb");
             let _ = std::fs::remove_dir_all(&target);
             let r = crate::tools::unpack(&vsix, "codelldb.vsix", &target, "");
@@ -576,15 +578,10 @@ pub async fn install_debugger(app: AppHandle, kind: String) -> Result<String, St
             Ok(crate::env::norm(target))
         }
         "jsdebug" => {
-            let release: serde_json::Value = serde_json::from_str(&crate::tools::http_text("https://api.github.com/repos/microsoft/vscode-js-debug/releases/latest")?).map_err(|e| e.to_string())?;
-            let url = release["assets"]
-                .as_array()
-                .and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.starts_with("js-debug-dap-") && n.ends_with(".tar.gz"))))
-                .and_then(|x| x["browser_download_url"].as_str())
-                .ok_or("proc:no_version:js-debug")?
-                .to_string();
+            let src = crate::tools::gh_asset("microsoft/vscode-js-debug", |n| n.starts_with("js-debug-dap-") && n.ends_with(".tar.gz"))?;
+            let url = src.url.clone();
             let archive = dir.join(".js-debug.tar.gz");
-            crate::tools::download(&app, "jsdebug", &url, &archive)?;
+            crate::tools::download(&app, "jsdebug", &src, &archive)?;
             let _ = std::fs::remove_dir_all(dir.join("js-debug"));
             let r = crate::tools::unpack(&archive, "js-debug.tar.gz", &dir, "");
             let _ = std::fs::remove_file(&archive);
@@ -596,20 +593,16 @@ pub async fn install_debugger(app: AppHandle, kind: String) -> Result<String, St
             Ok(crate::env::norm(dir.join("js-debug").join("src").join("dapDebugServer.js")))
         }
         "javadebug" => {
-            let base = "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin";
-            let meta = crate::tools::http_text(&format!("{base}/maven-metadata.xml"))?;
-            let version = meta
-                .split("<release>")
-                .nth(1)
-                .and_then(|s| s.split("</release>").next())
-                .ok_or("proc:no_version:java-debug")?
-                .to_string();
+            // Pinned with jdtls: Maven Central publishes only SHA-1 for it (see jdtls.rs).
+            let version = crate::jdtls::JAVA_DEBUG_VERSION;
             let target = dir.join("java-debug");
             // Old plugin jars would be loaded into jdtls next to the new one.
             let _ = std::fs::remove_dir_all(&target);
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
             let jar = target.join(format!("com.microsoft.java.debug.plugin-{version}.jar"));
-            crate::tools::download(&app, "javadebug", &format!("{base}/{version}/com.microsoft.java.debug.plugin-{version}.jar"), &jar)?;
+            crate::tools::download(&app, "javadebug", &crate::jdtls::java_debug_source(), &jar).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&target);
+            })?;
             Ok(crate::env::norm(jar))
         }
         "earlybird" => crate::tools::install_ocaml_package(&app, "earlybird", "earlybird", "ocamlearlybird"),
