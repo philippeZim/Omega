@@ -95,6 +95,8 @@ export interface Tab {
   viewRev?: number;
   /** The mode this tab is shown in; switching to the tab brings it back (#302). */
   mode?: Mode;
+  /** Unsaved content brought back after Omega quit unexpectedly (#170). Not autosaved: Ctrl+S keeps it, closing asks. */
+  recovered?: boolean;
 }
 
 export const app = $state({
@@ -173,6 +175,14 @@ export const collabHooks = {
 };
 export const isRemotePath = (p: string | null | undefined) => !!p && p.startsWith("collab:");
 
+/** Crash recovery (set by recovery.svelte.ts, #170): told about every edit, close and window close. */
+export const recoveryHooks = {
+  changed: (_id: string, _dirty: boolean) => {},
+  closed: (_id: string) => {},
+  /** The window closes for good; its unsaved work was saved or let go. */
+  clear: async () => {},
+};
+
 /** Resolves "." and ".." segments of an absolute path ("/p/../x" → "/x"). */
 export function resolveDots(path: string): string {
   if (!/(^|\/)\.\.?(\/|$)/.test(path)) return path;
@@ -216,7 +226,7 @@ const autosaveTimers = new Map<string, number>();
 
 function scheduleAutosave(id: string) {
   const t = app.tabs.find((t) => t.id === id);
-  if (!t?.path || t.large || isRemotePath(t.path)) return;
+  if (!t?.path || t.large || t.recovered || isRemotePath(t.path)) return;
   clearTimeout(autosaveTimers.get(id));
   autosaveTimers.set(id, window.setTimeout(() => autosave(id), AUTOSAVE_DELAY));
 }
@@ -226,7 +236,7 @@ async function autosave(id: string | null) {
   clearTimeout(autosaveTimers.get(id));
   autosaveTimers.delete(id);
   const t = app.tabs.find((t) => t.id === id);
-  if (!t?.path || !t.dirty || t.deleted || t.large || isRemotePath(t.path)) return;
+  if (!t?.path || !t.dirty || t.deleted || t.large || t.recovered || isRemotePath(t.path)) return;
   // Deleted outside Omega before the watcher noticed: don't bring the file back (#32).
   if (!(await fsApi.exists(t.path))) return markDeleted(t);
   await save(id);
@@ -243,9 +253,9 @@ function markDeleted(tab: Tab) {
 
 /**
  * Tabs whose edits would be lost on quit after flushAutosave(): new files that never got a path,
- * files deleted outside Omega (#32) and large files (#174): autosave skips all of those.
+ * files deleted outside Omega (#32), large files (#174) and recovered tabs (#170): autosave skips all of those.
  */
-export const unsavedTabs = () => app.tabs.filter((t) => t.dirty && (!t.path || t.deleted || t.large));
+export const unsavedTabs = () => app.tabs.filter((t) => t.dirty && (!t.path || t.deleted || t.large || t.recovered));
 
 /** Writes every modified file that has a path. */
 export async function flushAutosave() {
@@ -459,6 +469,7 @@ export async function syncFromDisk(paths?: string[]) {
           t.eol = detectEol(raw);
           ed.markSaved(t.id);
           t.dirty = false;
+          recoveryHooks.changed(t.id, false);
         } else void resolveConflict(t);
       }
       only = null; // a call came in meanwhile: check every tab
@@ -474,10 +485,12 @@ getCurrentWindow()
   .onCloseRequested(async (e) => {
     await flushAutosave();
     const lost = unsavedTabs();
-    if (!lost.length) return;
+    if (!lost.length) return recoveryHooks.clear().catch(() => {});
     e.preventDefault();
     const ok = await ui.confirm(t("app.quitUnsavedTitle", { n: lost.length }), t("app.quitUnsavedMessage"), t("app.quitAnyway"), true);
-    if (ok) await getCurrentWindow().destroy();
+    if (!ok) return;
+    await recoveryHooks.clear().catch(() => {});
+    await getCurrentWindow().destroy();
   })
   .catch(() => {});
 
@@ -487,7 +500,9 @@ ed.setCallbacks({
     if (t && isRemotePath(t.path)) dirty = false; // the host saves shared files
     if (t?.deleted) dirty = true; // only an explicit save brings the file back
     if (t && t.dirty !== dirty) t.dirty = dirty;
+    if (t?.recovered && !dirty) t.recovered = false; // back to what is on disk: nothing left to recover
     if (dirty) scheduleAutosave(id);
+    recoveryHooks.changed(id, dirty);
   },
   onCursor(line, col, selected) {
     app.cursor = { line, col, selected };
@@ -1010,6 +1025,51 @@ export function newFile() {
   activate(id);
 }
 
+/** What a recovery entry brings back (#170); see recoveryData.ts. */
+export interface Recovered {
+  id: string;
+  path: string | null;
+  name: string;
+  text: string;
+  eol?: Eol;
+  mode?: Mode;
+}
+
+/**
+ * Brings back a tab's unsaved content after Omega quit unexpectedly (#170). A file that is open
+ * (from the session) or still on disk gets the content as unsaved edits; anything else becomes a
+ * tab of its own. Returns the tab, or null if nothing was lost (the file already has this content).
+ */
+export async function restoreRecovered(r: Recovered): Promise<string | null> {
+  const path = r.path && !isRemotePath(r.path) ? r.path : null;
+  const textTab = (p: string) => app.tabs.find((t) => t.path === p && !t.viewOf && !t.headOf && ed.hasDoc(t.id));
+  let tab = path ? textTab(path) : undefined;
+  if (path && !tab && (await fsApi.exists(path).catch(() => false))) {
+    // Already on disk as it was (the crash came after the save): nothing to bring back.
+    const disk = await fsApi.readFile(path).then(fromDisk, () => null);
+    if (disk === r.text) return null;
+    await openFile(path, true, true);
+    tab = textTab(path);
+  }
+  if (tab) {
+    if (ed.getText(tab.id) === r.text) return null;
+    tab.recovered = true; // before the edit, so autosave doesn't write it right away
+    ed.replaceDocText(tab.id, r.text);
+    tab.dirty = ed.isDirty(tab.id);
+    return tab.id;
+  }
+  const id = app.tabs.some((t) => t.id === r.id) ? uid() : r.id;
+  // A file that is gone stays unsaved under its path (like one deleted outside Omega, #32).
+  const gone = !!path && !(await fsApi.exists(path).catch(() => false));
+  ed.createDoc(id, r.text, "");
+  const name = path ? basename(path) : r.name;
+  app.tabs.push({ id, path: gone ? path : null, name, dirty: true, recovered: true, deleted: gone || undefined, eol: r.eol, mode: r.mode, root: path && inRoot(path, app.root) ? app.root : null });
+  const back = app.activeId;
+  activate(id);
+  if (back) activate(back);
+  return id;
+}
+
 /** New File from the UI: a connected guest creates it in the host's project (#133). */
 export async function newFileInSession() {
   if (guestGuard.status() === "connected") {
@@ -1052,6 +1112,7 @@ export async function closeTab(id: string, force = false) {
   app.tabs.splice(idx, 1);
   const wasActive = app.activeId === id;
   collabHooks.tabClosed(tab.path, tab.id);
+  recoveryHooks.closed(id);
   const closedFile = tab.path ?? tab.viewOf;
   if (closedFile && !isRemotePath(closedFile)) {
     closedPaths.push(closedFile);
@@ -1140,6 +1201,7 @@ export async function save(id = app.activeId, forceDialog = false, overwrite = f
   }
   ed.markSaved(tab.id, snapshot);
   tab.deleted = false;
+  tab.recovered = false;
   window.dispatchEvent(new CustomEvent("omega:saved", { detail: path }));
   if (!tab.large) void saveLspDoc(path, ed.getText(tab.id));
   if (tab.path !== path) {
@@ -1150,6 +1212,7 @@ export async function save(id = app.activeId, forceDialog = false, overwrite = f
     refreshGroups();
   }
   tab.dirty = ed.isDirty(tab.id);
+  recoveryHooks.changed(tab.id, tab.dirty);
   if (tab.dirty) scheduleAutosave(tab.id);
   return true;
 }

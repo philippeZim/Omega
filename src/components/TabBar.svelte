@@ -81,6 +81,7 @@
         class="tab"
         class:active={tab.id === group?.active}
         class:foreign={!!foreign}
+        class:recovered={!!tab.recovered}
         class:dragging={tabDrag.id === tab.id && tabDrag.from === gid}
         role="tab"
         tabindex="0"
@@ -90,7 +91,7 @@
         onkeydown={(e) => e.key === "Enter" && activateIn(gid, tab.id)}
         onauxclick={(e) => e.button === 1 && close(tab.id)}
         oncontextmenu={(e) => menu(e, tab.id, tab.path)}
-        title={foreign ? `${tab.path}\n${t("app.foreignTab", { project: foreign })}` : (tab.path ?? tab.name)}
+        title={(foreign ? `${tab.path}\n${t("app.foreignTab", { project: foreign })}` : (tab.path ?? tab.name)) + (tab.recovered ? `\n${t("app.recovery.tab")}` : "")}
       >
         {#if foreign}<span class="proj">{foreign}</span>{/if}
         <span class="name">{tab.name}</span>
@@ -167,6 +168,8 @@
   .tab.foreign { padding-left: 5px; border: 1px dashed rgba(var(--fg-rgb), 0.16); }
   .tab.foreign .name { font-style: italic; opacity: 0.7; }
   .tab.foreign.active .name, .tab.foreign:hover .name { opacity: 0.9; }
+  /* Brought back after a crash (#170): unsaved until the user saves it. */
+  .tab.recovered .name { color: var(--orange); }
   .proj {
     flex-shrink: 1;
     min-width: 0;
