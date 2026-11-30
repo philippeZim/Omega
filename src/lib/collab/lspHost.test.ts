@@ -17,6 +17,10 @@ const h = vi.hoisted(() => ({
   symbols: vi.fn(),
   topics: new Map<string, any>(),
   methods: new Map<string, any>(),
+  /** Project files on the host's disk, and those open in the session (live text). */
+  disk: new Map<string, string>(),
+  live: new Map<string, string>(),
+  reads: [] as string[],
 }));
 vi.mock("./collab.svelte", () => ({ collab: h.collab, sessionEndHooks: h.endHooks, send: vi.fn(), onCollabMessage: vi.fn() }));
 vi.mock("./rpc.svelte", () => ({
@@ -33,6 +37,7 @@ vi.mock("./share.svelte", () => ({
   sharedDocs: () => h.docs,
   sharedDocListeners: h.listeners,
   guestPathOk: h.pathOk,
+  hostLiveText: (_scope: unknown, rel: string) => h.live.get(rel),
   guestScope: () => ({
     root: "/p",
     live: () => h.app.root === "/p",
@@ -46,7 +51,15 @@ vi.mock("../state.svelte", () => ({ app: h.app }));
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
   joinPath: (a: string, b: string) => `${a}/${b}`,
-  fsApi: { homeDir: async () => "/home/me", exists: async (p: string) => h.styleFiles.has(p) },
+  fsApi: {
+    homeDir: async () => "/home/me",
+    exists: async (p: string) => h.styleFiles.has(p),
+    readFile: async (p: string) => {
+      h.reads.push(p);
+      if (!h.disk.has(p)) throw new Error("not found");
+      return h.disk.get(p)!;
+    },
+  },
 }));
 vi.mock("../code/languages", async (importOriginal) => ({ ...(await importOriginal<typeof import("../code/languages")>()), langById: (id: string) => ({ id }), langFor: (p: string) => (p.endsWith(".py") ? { id: "python", server: "python", lspId: "python" } : p.endsWith(".c") ? { id: "c", server: "clangd", lspId: "c" } : null) }));
 vi.mock("../code/lsp.svelte", () => ({
@@ -331,7 +344,7 @@ async function ready(text = "x = 1\n", rel = "a.py") {
 const at = (text: string) => ({ len: text.length, hash: textHash(text) });
 const P = { line: 0, character: 1 };
 
-test.each(["lsp.completion", "lsp.hover", "lsp.definition"])("%s refuses bad params", (name) => {
+test.each(["lsp.completion", "lsp.hover", "lsp.definition", "lsp.references"])("%s refuses bad params", (name) => {
   const def = h.methods.get(name);
   const good = { path: "a.py", at: at("x"), pos: P, explicit: true };
   expect(def.validate(good)).not.toBeNull();
@@ -343,7 +356,7 @@ test("only read features are open to every guest; edits need the edit right", ()
   expect(h.methods.get("lsp.format").capability).toBe("edit");
   expect(h.methods.get("lsp.fixes").capability).toBe("edit");
   for (const m of ["lsp.completion", "lsp.resolve"]) expect(h.methods.get(m).capability).toBe("edit");
-  for (const m of ["lsp.hover", "lsp.definition", "lsp.symbols"]) expect(h.methods.get(m).capability).toBeNull();
+  for (const m of ["lsp.hover", "lsp.definition", "lsp.symbols", "lsp.references"]) expect(h.methods.get(m).capability).toBeNull();
 });
 
 test("no method can run a server command", () => {
@@ -709,4 +722,70 @@ test("a file the host set to another language gets no guest session, and a runni
   } finally {
     setLanguageOverride("/p/a.py", null);
   }
+});
+
+describe("references (#185)", () => {
+  const R = (uri: string, line: number, c1: number, c2: number) => ({ uri, range: { start: { line, character: c1 }, end: { line, character: c2 } } });
+  beforeEach(() => {
+    h.disk.clear();
+    h.live.clear();
+    h.reads.length = 0;
+  });
+
+  test("shared files come with their lines; others are only counted", async () => {
+    await ready("x = 1\nprint(x)\n");
+    h.client.capabilities = { ...h.client.capabilities, referencesProvider: true } as any;
+    h.disk.set("/p/src/b.py", "from a import x\n\n    y = x + 1\n");
+    h.client.request.mockImplementation(async (m: string) =>
+      m === "textDocument/references"
+        ? [
+            R("file:///p/src/b.py", 2, 8, 9),
+            R("file:///p/a.py", 1, 6, 7),
+            R("file:///p/a.py", 0, 0, 1),
+            R("file:///usr/lib/python3/x.py", 3, 0, 1), // outside the project
+            R("file:///p/.git/x.py", 0, 0, 1), // inside .git
+            R("file:///p/ext/link.py", 0, 0, 1), // a symlink out of the project
+            R("jdt://contents/String.class", 0, 0, 1),
+          ]
+        : null,
+    );
+    h.pathOk.mockImplementation(async (rel: string) => rel !== "ext/link.py");
+    h.live.set("a.py", "x = 1\nprint(x)\n");
+    h.disk.set("/p/a.py", "stale\nstale\n");
+    const r = await run("lsp.references", { path: "a.py", at: at("x = 1\nprint(x)\n"), pos: P });
+    expect(h.client.request.mock.calls.at(-1)).toEqual(["textDocument/references", { textDocument: { uri: URI }, position: P, context: { includeDeclaration: true } }, 60_000]);
+    expect(r.total).toBe(3);
+    expect(r.hidden).toBe(4);
+    expect(r.refs.map((x: any) => `${x.path}:${x.range.start.line}`)).toEqual(["a.py:0", "a.py:1", "src/b.py:2"]);
+    // a.py is open in the session: its live text, never the disk's.
+    expect(r.refs[1].preview).toEqual({ text: "print(x)", from: 6, to: 7 });
+    expect(r.refs[2].preview).toEqual({ text: "y = x + 1", from: 4, to: 5 });
+    expect(h.reads).toEqual(["/p/src/b.py"]);
+    // Nothing about the hidden places crosses.
+    const wire = JSON.stringify(r);
+    for (const s of ["/usr/lib", ".git", "link.py", "jdt:", "/p/"]) expect(wire).not.toContain(s);
+  });
+
+  test("an unreadable file is listed without a line; the answer is capped", async () => {
+    await ready();
+    h.client.capabilities = { ...h.client.capabilities, referencesProvider: true } as any;
+    const many = Array.from({ length: LSP_LIMITS.references + 10 }, (_, i) => R("file:///p/big.py", i, 0, 1));
+    h.client.request.mockResolvedValue([R("file:///p/missing.py", 0, 0, 1), ...many]);
+    const r = await run("lsp.references", { path: "a.py", at: at("x = 1\n"), pos: P });
+    expect(r.refs).toHaveLength(LSP_LIMITS.references);
+    expect(r.total).toBe(LSP_LIMITS.references + 11);
+    expect(r.refs.every((x: any) => x.preview === null)).toBe(true);
+  });
+
+  test("a server without references says unsupported, and a cancelled lookup stops", async () => {
+    await ready();
+    await expect(run("lsp.references", { path: "a.py", at: at("x = 1\n"), pos: P })).rejects.toMatchObject({ code: "unsupported" });
+    h.client.capabilities = { ...h.client.capabilities, referencesProvider: true } as any;
+    const ctl = new AbortController();
+    h.client.request.mockImplementation(() => new Promise(() => {}));
+    const p = run("lsp.references", { path: "a.py", at: at("x = 1\n"), pos: P }, { peer: "g1", signal: ctl.signal });
+    await vi.waitFor(() => expect(h.client.request).toHaveBeenCalledWith("textDocument/references", expect.anything(), 60_000));
+    ctl.abort();
+    await expect(p).rejects.toMatchObject({ code: "cancelled" });
+  });
 });

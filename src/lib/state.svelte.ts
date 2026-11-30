@@ -27,7 +27,7 @@ setLspHooks({
   workspace: () => app.root,
   askInstall: (_kind, name) =>
     ui.confirm(t("app.lspInstallTitle"), t("app.lspInstallMessage", { name }), t("app.install")),
-  navigate: async (path, line, ch) => {
+  navigate: async (path, line, ch, to) => {
     await openFile(path, false, true);
     // The open can be cancelled (large file) or fail: the cursor must not jump in another file.
     const wanted = resolveDots(normPath(path));
@@ -35,10 +35,21 @@ setLspHooks({
     if (tab?.path !== wanted && tab?.headOf !== wanted) return;
     const view = ed.getView();
     if (!view) return;
-    const l = view.state.doc.line(Math.min(line + 1, view.state.doc.lines));
-    const pos = Math.min(l.to, l.from + ch);
-    view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
-    view.focus();
+    const doc = view.state.doc;
+    const at = (ln: number, c: number) => {
+      const l = doc.line(Math.min(ln + 1, doc.lines));
+      return Math.min(l.to, l.from + c);
+    };
+    const pos = at(line, ch);
+    // A reference comes with its range, which gets selected.
+    const selection = to?.endCh !== undefined ? { anchor: pos, head: Math.max(pos, at(to.endLine ?? line, to.endCh)) } : { anchor: pos };
+    view.dispatch({ selection, scrollIntoView: true });
+    if (to?.focus !== false) view.focus();
+  },
+  readText: async (path) => {
+    const tab = app.tabs.find((x) => x.path === path && !x.large && ed.hasDoc(x.id));
+    if (tab) return ed.getText(tab.id);
+    return fromDisk(await fsApi.readFile(path));
   },
 });
 
