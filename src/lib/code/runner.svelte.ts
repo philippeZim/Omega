@@ -1,4 +1,5 @@
 /** Glue between the UI and projects.ts: current project, running actions, new-project flow. */
+import { isSshPath } from "../remote/ssh.svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { detectProject, type Action, type Project, TEMPLATES } from "./projects";
 import { versionSettings, type VersionSetting } from "./versions";
@@ -164,6 +165,8 @@ async function current(a: Action, p: Project): Promise<[Action | null | undefine
 export async function runAction(action: Action | null | undefined, checkedArg?: string) {
   if (!action?.cmd || !runner.project) return;
   if (runnerRemote.run) return runnerRemote.run(action);
+  // SSH remote projects run on the server, which isn't possible yet (#314).
+  if (isSshPath(runner.project.root) || isSshPath(activeTab()?.path)) return ui.toast(t("remote.unsupported"), "error");
   if (activeTab()?.large && fileDependent(action)) return ui.toast(t("code.large.noRun"), "error");
   const [a, p] = await current(action, runner.project);
   if (!a?.cmd || !p) return;

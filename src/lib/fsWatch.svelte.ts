@@ -22,6 +22,10 @@ listen<{ dirs: string[]; files: string[] }>("fs-changed", ({ payload }) => {
   for (const fn of fileListeners) fn(payload.files);
 });
 
+/** Watches the open folder. A folder on an SSH server is watched once its connection is up
+ *  (`watch_dir` still records it as the window's project right away). */
 export function watchRoot(dir: string | null) {
-  invoke("watch_dir", { path: dir }).catch((e) => console.warn("watch_dir:", e));
+  invoke("watch_dir", { path: dir }).catch((e) => {
+    if (String(e) !== "ssh:disconnected") console.warn("watch_dir:", e);
+  });
 }

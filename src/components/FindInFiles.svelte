@@ -278,7 +278,7 @@
           <span class="loc">{basename(rel(h.file))} <b>{h.line}</b></span>
         </button>
       {:else}
-        <p class="empty">{find.query ? (find.running ? t("git.search.searching") : t("common.noResults")) : t("git.search.enterQuery")}</p>
+        <p class="empty">{find.query ? (find.running ? t("git.search.searching") : find.error ? "" : t("common.noResults")) : t("git.search.enterQuery")}</p>
       {/each}
       {#if remote && find.truncated}<p class="empty">{t("git.search.limited")}</p>{/if}
     </div>

@@ -8,9 +8,10 @@ import * as git from "./strings/git";
 import * as code from "./strings/code";
 import * as ai from "./strings/ai";
 import * as tools from "./strings/tools";
+import * as remote from "./strings/remote";
 import { i18n, onLocaleChange, pick, setLocale, t, type Key } from "./index.svelte";
 
-const AREAS = { common, help, commands, app, git, code, ai, tools } as Record<string, Record<"en" | "de" | "fr", Record<string, string>>>;
+const AREAS = { common, help, commands, app, git, code, ai, tools, remote } as Record<string, Record<"en" | "de" | "fr", Record<string, string>>>;
 const placeholders = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 
 describe("dictionaries", () => {

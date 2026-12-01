@@ -15,6 +15,7 @@ import { closeLspDoc, notifyFilesChanged, saveLspDoc } from "./code/lsp.svelte";
 import { renameHooks } from "./code/rename.svelte";
 import { t } from "./i18n/index.svelte";
 import { onFilesChanged, watchRoot } from "./fsWatch.svelte";
+import { connect, isSshPath, onConnected, rememberFolder, sshParts } from "./remote/ssh.svelte";
 import { detectEol, fromDisk, toDisk, type Eol } from "./eol";
 import { findHeadingLine } from "./headingAnchor";
 import { blockedAsGuest, guestGuard } from "./collab/guard";
@@ -207,6 +208,9 @@ export const recoveryHooks = {
 /** Resolves "." and ".." segments of an absolute path ("/p/../x" → "/x"). */
 export function resolveDots(path: string): string {
   if (!/(^|\/)\.\.?(\/|$)/.test(path)) return path;
+  // An SSH remote path resolves below its connection (#312).
+  const ssh = /^ssh:\/\/[A-Za-z0-9_-]+/.exec(path)?.[0];
+  if (ssh) return ssh + resolveDots(path.slice(ssh.length).replace(/^\/?([A-Za-z]:)/, "$1") || "/").replace(/^(?=[A-Za-z]:)/, "/");
   const out: string[] = [];
   for (const seg of path.split("/")) {
     if (seg === ".") continue;
@@ -1265,8 +1269,27 @@ export function setRoot(dir: string | null) {
   else localStorage.removeItem("root");
   app.treeVersion++;
   watchRoot(dir);
+  if (isSshPath(dir)) {
+    rememberFolder(dir!);
+    connectRoot();
+  }
 }
 watchRoot(app.root);
+
+/** A folder on an SSH server needs its connection: connect (asking for a password if needed). */
+function connectRoot() {
+  const parts = isSshPath(app.root) ? sshParts(app.root) : null;
+  if (parts) connect(parts.id).catch(() => {});
+}
+connectRoot();
+
+// Once the server is reachable (again), list and watch the open remote folder.
+onConnected((id) => {
+  if (isSshPath(app.root) && sshParts(app.root)?.id === id) {
+    watchRoot(app.root);
+    app.treeVersion++;
+  }
+});
 
 /** Called after a rename/delete in the explorer so open tabs follow the file. */
 export function pathMoved(from: string, to: string | null) {

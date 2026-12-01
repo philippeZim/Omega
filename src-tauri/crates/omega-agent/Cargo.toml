@@ -4,6 +4,7 @@ version = "0.2.2"
 description = "Runs on an SSH server and gives Omega access to its files"
 license = "GPL-3.0-or-later"
 edition = "2024"
+publish = false
 
 [dependencies]
 omega-core = { path = "../omega-core" }
