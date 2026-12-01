@@ -11,7 +11,67 @@ permissions:
   contents: write
 
 jobs:
+  # omega-agent for every server an SSH remote project can live on (#312). Every installer carries
+  # all of them, so Omega on any OS can open a folder on any other.
+  agents:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          - platform: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - platform: windows-latest
+            targets: x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (2026-11-15)
+        with:
+          toolchain: stable
+
+      - name: Rust targets
+        shell: bash
+        run: rustup target add ${{ matrix.targets }}
+
+      # Static Linux builds for any distribution, also ARM, through zig as the linker.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: matrix.platform == 'ubuntu-22.04'
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        if: matrix.platform == 'ubuntu-22.04'
+        run: cargo install --locked cargo-zigbuild@0.24.1
+
+      - name: Build omega-agent
+        shell: bash
+        # Windows: the C runtime linked in, so a server needs no Visual C++ redistributable.
+        env:
+          RUSTFLAGS: ${{ matrix.platform == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          mkdir -p agents
+          for t in ${{ matrix.targets }}; do
+            if [ "${{ matrix.platform }}" = "ubuntu-22.04" ]; then
+              cargo zigbuild --manifest-path src-tauri/Cargo.toml --release --locked -p omega-agent --target "$t"
+            else
+              cargo build --manifest-path src-tauri/Cargo.toml --release --locked -p omega-agent --target "$t"
+            fi
+            ext=""; case "$t" in *windows*) ext=".exe";; esac
+            cp "src-tauri/target/$t/release/omega-agent$ext" "agents/omega-agent-$t$ext"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agents-${{ matrix.platform }}
+          path: agents/
+          if-no-files-found: error
+          retention-days: 3
+
   build:
+    needs: agents
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +114,19 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - run: pnpm install --frozen-lockfile
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: agents-*
+          path: src-tauri/agents
+          merge-multiple: true
+
+      # Bundled as resources (see remote/agents.rs); compressed, the six builds add a few MB.
+      - name: Compress the agents
+        shell: bash
+        run: |
+          ls src-tauri/agents/omega-agent-* > /dev/null
+          gzip -9 src-tauri/agents/omega-agent-*
 
       # The updater compares versions, so a tag that doesn't match the app version would break it.
       - name: Read the app version (and check it matches the tag)

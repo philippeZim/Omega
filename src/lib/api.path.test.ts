@@ -48,4 +48,20 @@ describe("path helpers", () => {
     expect(normPath("\\\\server\\share")).toBe("//server/share");
     expect(normPath("/a\\b")).toBe("/a\\b");
   });
+
+  test("SSH remote paths (#312)", () => {
+    expect(isAbsolute("ssh://box1/home/me")).toBe(true);
+    expect(dirname("ssh://box1/home/me")).toBe("ssh://box1/home");
+    expect(dirname("ssh://box1/home")).toBe("ssh://box1/");
+    expect(dirname("ssh://box1/")).toBe("ssh://box1/");
+    expect(dirname("ssh://w/C:/Users")).toBe("ssh://w/C:/");
+    expect(isRoot("ssh://box1/")).toBe(true);
+    expect(isRoot("ssh://box1")).toBe(true);
+    expect(isRoot("ssh://w/C:/")).toBe(true);
+    expect(isRoot("ssh://box1/home")).toBe(false);
+    expect(isRoot("/C:/")).toBe(false);
+    expect(basename("ssh://box1/home/me/a.txt")).toBe("a.txt");
+    expect(joinPath("ssh://box1/", "home")).toBe("ssh://box1/home");
+    expect(normPath("ssh://box1/a")).toBe("ssh://box1/a");
+  });
 });

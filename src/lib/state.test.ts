@@ -508,6 +508,10 @@ describe("createEntry: names that leave the folder (#35)", () => {
     expect(st.inRoot("/p/./a.txt", "/p")).toBe(true);
     expect(st.resolveDots("/..")).toBe("/");
     expect(st.resolveDots("C:/a/..")).toBe("C:/");
+    // SSH remote paths stay on their connection (#312).
+    expect(st.resolveDots("ssh://box1/home/me/../x")).toBe("ssh://box1/home/x");
+    expect(st.resolveDots("ssh://box1/home/../..")).toBe("ssh://box1/");
+    expect(st.resolveDots("ssh://w/C:/a/..")).toBe("ssh://w/C:/");
   });
 
   test("openFile normalises .. in the tab path", async () => {

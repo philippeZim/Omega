@@ -56,7 +56,8 @@
         "installerHooks": "windows/hooks.nsh"
       }
     },
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "resources": ["agents/*"]
   },
   "plugins": {
     "updater": {
