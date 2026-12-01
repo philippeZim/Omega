@@ -1,427 +1,213 @@
+//! File commands of the frontend. Local paths go to `omega_core::fs`; `ssh://` paths of an SSH
+//! remote project go to its agent (`crate::remote`), which runs the same code on the server.
+
+pub use omega_core::fs::*;
+use crate::remote::{self, Remote};
+use omega_core::proto::{Bytes, Op};
 use serde::Serialize;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-#[derive(Serialize)]
-pub struct Entry {
-    name: String,
-    path: String,
-    is_dir: bool,
-}
-
-fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
-}
-
-/// File errors the frontend shows translated (`src/lib/fsError.ts`) are sent as a stable code
-/// `fs:<code>`; any other error stays the OS message.
-fn io_err(e: std::io::Error) -> String {
-    use std::io::ErrorKind::*;
-    let code = match e.kind() {
-        NotFound => "not_found",
-        PermissionDenied => "permission_denied",
-        AlreadyExists => "exists",
-        IsADirectory => "is_dir",
-        NotADirectory => "not_dir",
-        DirectoryNotEmpty => "not_empty",
-        _ => return e.to_string(),
-    };
-    format!("fs:{code}")
-}
 
 /// Each window's open project folder (set by `watch_dir`), for the symlink check of new entries (#91).
 static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> = std::sync::LazyLock::new(Default::default);
 
-/// Refuses to create `target` when its path lies inside the open project but its folder resolves
-/// (through a symlinked folder) to somewhere outside it. Paths outside the project (Save As
-/// elsewhere) and saving existing files stay allowed.
+fn owner_root(owner: &str) -> Option<PathBuf> {
+    ROOTS.lock().ok().and_then(|r| r.get(owner).cloned())
+}
+
+/// Refuses a new entry that would leave the window's project through a symlinked folder.
+#[cfg(test)]
 fn check_new_entry(owner: &str, target: &Path) -> Result<(), String> {
-    let root = ROOTS.lock().ok().and_then(|r| r.get(owner).cloned());
-    match root {
-        Some(root) => check_new_entry_in(&root, target),
-        None => Ok(()),
-    }
+    omega_core::fs::check_new_entry(owner_root(owner).as_deref(), target)
 }
 
-fn check_new_entry_in(root: &Path, target: &Path) -> Result<(), String> {
-    if !target.starts_with(root) {
-        return Ok(());
-    }
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    // Missing folders in between get created, so the nearest existing one decides.
-    let mut dir = target.parent();
-    while let Some(d) = dir {
-        if let Ok(c) = d.canonicalize() {
-            return if c.starts_with(&root) { Ok(()) } else { Err("fs:outside_project".into()) };
-        }
-        dir = d.parent();
-    }
-    Ok(())
+/// The window's project folder on the server of `r`, if it is open on that server.
+fn remote_root(owner: &str, r: &Remote) -> Option<String> {
+    let root = owner_root(owner)?;
+    let (conn, path) = remote::split(root.to_str()?)?;
+    (conn == r.conn).then_some(path)
 }
 
-const HIDDEN: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", ".idea"];
-
-#[tauri::command]
-pub fn list_dir(path: String) -> Result<Vec<Entry>, String> {
-    let mut out: Vec<Entry> = fs::read_dir(&path)
-        .map_err(io_err)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            if HIDDEN.contains(&name.as_str()) {
-                return None;
-            }
-            let ft = e.file_type().ok()?;
-            // `file_type` does not follow symlinks; a link to a directory is listed as a folder.
-            // Broken links fall back to being shown as files.
-            let is_dir = ft.is_dir() || (ft.is_symlink() && fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false));
-            Some(Entry { name, path: crate::env::norm(e.path()), is_dir })
-        })
-        .collect();
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    Ok(out)
-}
-
-/// Largest file read whole into memory. Above it a file only opens as a read-only head (#174).
-pub(crate) const MAX_TEXT_FILE: u64 = 8 * 1024 * 1024;
-/// Largest file that can still be opened whole, editable, with reduced features, after a warning.
-pub(crate) const MAX_LARGE_FILE: u64 = 64 * 1024 * 1024;
-/// How much of a too large file the read-only view shows.
-const HEAD_BYTES: u64 = 1024 * 1024;
-
-fn open_for_read(path: &str) -> Result<fs::File, String> {
-    // Windows reports opening a folder as "access denied".
-    let file = fs::File::open(path).map_err(|e| if Path::new(path).is_dir() { "fs:is_dir".to_string() } else { io_err(e) })?;
-    if file.metadata().is_ok_and(|m| m.is_dir()) {
-        return Err("fs:is_dir".into());
-    }
-    Ok(file)
-}
-
-/// The whole file, or `fs:too_large` above `max` bytes. The read is bounded as well as the size
-/// check, because a file can grow in between and devices report no size.
-pub(crate) fn read_limited(path: &str, max: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let file = open_for_read(path)?;
-    if file.metadata().is_ok_and(|m| m.len() > max) {
-        return Err("fs:too_large".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes).map_err(io_err)?;
-    if bytes.len() as u64 > max {
-        return Err("fs:too_large".into());
-    }
-    Ok(bytes)
+/// Runs blocking file work off the async runtime's threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?
 }
 
 #[tauri::command]
-pub fn read_file(path: String) -> Result<String, String> {
-    let bytes = read_limited(&path, MAX_TEXT_FILE)?;
-    String::from_utf8(bytes).map_err(|_| "fs:not_utf8".into())
+pub async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
+    if let Some(r) = remote::of(&path) {
+        let entries: Vec<Entry> = r.call(Op::ListDir { path: r.path.clone() }).await?;
+        return Ok(entries.into_iter().map(|e| Entry { path: r.local(&e.path), ..e }).collect());
+    }
+    blocking(move || omega_core::fs::list_dir(&path)).await
 }
 
-/// A whole file for the large-file tier: regular, valid UTF-8 text without NUL bytes, and at most
-/// `MAX_LARGE_FILE` bytes also if it grows while being read.
-fn read_large(path: &str) -> Result<Vec<u8>, String> {
-    // Checked before opening, because opening a FIFO would block.
-    let meta = fs::metadata(path).map_err(io_err)?;
-    if meta.is_dir() {
-        return Err("fs:is_dir".into());
+#[tauri::command]
+pub async fn read_file(path: String) -> Result<String, String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::ReadFile { path: r.path.clone() }).await;
     }
-    if !meta.is_file() {
-        return Err("fs:not_utf8".into());
-    }
-    let bytes = read_limited(path, MAX_LARGE_FILE)?;
-    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-        return Err("fs:not_utf8".into());
-    }
-    Ok(bytes)
+    blocking(move || omega_core::fs::read_file(&path)).await
 }
 
 /// `read_file` for files of 8 to 64 MiB the user chose to open. Off the main thread, and sent as
 /// raw bytes, because JSON would double the memory for the transfer.
 #[tauri::command]
 pub async fn read_file_large(path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || read_large(&path)).await.map_err(err)??;
+    let bytes = match remote::of(&path) {
+        Some(r) => r.call_bytes(Op::ReadLarge { path: r.path.clone() }).await?,
+        None => blocking(move || read_large(&path)).await?,
+    };
     Ok(tauri::ipc::Response::new(bytes))
-}
-
-/// Largest image or PDF a viewer tab loads.
-const MAX_VIEW_FILE: u64 = MAX_LARGE_FILE;
-
-/// A whole regular file for a viewer tab, at most `max` bytes also if it grows while being read.
-fn read_view(path: &str, max: u64) -> Result<Vec<u8>, String> {
-    // Checked before opening, because opening a FIFO would block.
-    let meta = fs::metadata(path).map_err(io_err)?;
-    if meta.is_dir() {
-        return Err("fs:is_dir".into());
-    }
-    if !meta.is_file() {
-        return Err("fs:not_file".into());
-    }
-    read_limited(path, max)
 }
 
 /// The bytes of an image or PDF for a read-only viewer tab, sent raw like `read_file_large`.
 #[tauri::command]
 pub async fn read_file_view(path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || read_view(&path, MAX_VIEW_FILE)).await.map_err(err)??;
+    let bytes = match remote::of(&path) {
+        Some(r) => r.call_bytes(Op::ReadView { path: r.path.clone() }).await?,
+        None => blocking(move || read_view(&path, MAX_VIEW_FILE)).await?,
+    };
     Ok(tauri::ipc::Response::new(bytes))
-}
-
-/// Largest piece of a PDF one `read_file_range` returns.
-const MAX_RANGE_READ: u64 = 4 * 1024 * 1024;
-
-fn modified_ms(m: &fs::Metadata) -> u64 {
-    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
-}
-
-/// `len` bytes from `offset` of a regular file; less at its end. `fs:changed` if the open file no
-/// longer has the size and time the document was opened with, so two versions never mix.
-fn read_range(path: &str, offset: u64, len: u64, max: u64, size: u64, modified: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    if len > max {
-        return Err("fs:too_large".into());
-    }
-    // Checked before opening, because opening a FIFO would block.
-    let meta = fs::metadata(path).map_err(io_err)?;
-    if meta.is_dir() {
-        return Err("fs:is_dir".into());
-    }
-    if !meta.is_file() {
-        return Err("fs:not_file".into());
-    }
-    let file = open_for_read(path)?;
-    let same = || file.metadata().is_ok_and(|m| m.is_file() && m.len() == size && modified_ms(&m) == modified);
-    if !same() {
-        return Err("fs:changed".into());
-    }
-    let mut reader = &file;
-    reader.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-    let mut bytes = Vec::with_capacity(len as usize);
-    reader.take(len).read_to_end(&mut bytes).map_err(io_err)?;
-    // A write during the read would leave a mix in `bytes`.
-    if !same() {
-        return Err("fs:changed".into());
-    }
-    Ok(bytes)
 }
 
 /// A piece of a PDF for pdf.js, which asks for what it needs, so a viewer tab never loads the whole file.
 #[tauri::command]
 pub async fn read_file_range(path: String, offset: u64, length: u64, size: u64, modified: u64) -> Result<tauri::ipc::Response, String> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || read_range(&path, offset, length, MAX_RANGE_READ, size, modified)).await.map_err(err)??;
+    let bytes = match remote::of(&path) {
+        Some(r) => r.call_bytes(Op::ReadRange { path: r.path.clone(), offset, length, size, modified }).await?,
+        None => blocking(move || read_range(&path, offset, length, MAX_RANGE_READ, size, modified)).await?,
+    };
     Ok(tauri::ipc::Response::new(bytes))
-}
-
-#[derive(Serialize)]
-pub struct FileInfo {
-    size: u64,
-    /// `read_file` refuses it.
-    too_large: bool,
-    /// Even `read_file_large` refuses it: only the read-only start can be shown.
-    preview: bool,
-    /// Last change in ms since the epoch (0 if unknown).
-    modified: u64,
 }
 
 /// Size of a file and which tier it falls into.
 #[tauri::command]
-pub fn file_info(path: String) -> Result<FileInfo, String> {
-    let m = fs::metadata(&path).map_err(io_err)?;
-    let modified = modified_ms(&m);
-    Ok(FileInfo { size: m.len(), too_large: m.is_file() && m.len() > MAX_TEXT_FILE, preview: m.is_file() && m.len() > MAX_LARGE_FILE, modified })
-}
-
-#[derive(Serialize)]
-pub struct FileHead {
-    text: String,
-    size: u64,
+pub async fn file_info(path: String) -> Result<FileInfo, String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::FileInfo { path: r.path.clone() }).await;
+    }
+    blocking(move || omega_core::fs::file_info(&path)).await
 }
 
 /// The start of a regular file as text. Binary content stays `fs:not_utf8`, like in `read_file`.
 #[tauri::command]
-pub fn read_file_head(path: String) -> Result<FileHead, String> {
-    read_head(&path, HEAD_BYTES)
-}
-
-fn read_head(path: &str, max: u64) -> Result<FileHead, String> {
-    use std::io::Read;
-    let file = open_for_read(path)?;
-    let meta = file.metadata().map_err(io_err)?;
-    if !meta.is_file() {
-        return Err("fs:not_utf8".into());
+pub async fn read_file_head(path: String) -> Result<FileHead, String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::ReadHead { path: r.path.clone() }).await;
     }
-    let mut bytes = Vec::new();
-    file.take(max).read_to_end(&mut bytes).map_err(io_err)?;
-    // The cut can fall inside a character; anything else that isn't UTF-8 is binary.
-    if let Err(e) = std::str::from_utf8(&bytes) {
-        if e.error_len().is_some() {
-            return Err("fs:not_utf8".into());
-        }
-        bytes.truncate(e.valid_up_to());
-    }
-    if bytes.contains(&0) {
-        return Err("fs:not_utf8".into());
-    }
-    let text = String::from_utf8(bytes).map_err(|_| "fs:not_utf8".to_string())?;
-    Ok(FileHead { text, size: meta.len() })
+    blocking(move || omega_core::fs::read_file_head(&path)).await
 }
 
 #[tauri::command]
-pub fn write_file(path: String, content: String) -> Result<(), String> {
-    if let Some(parent) = Path::new(&path).parent() {
-        fs::create_dir_all(parent).map_err(io_err)?;
+pub async fn write_file(path: String, content: String) -> Result<(), String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::WriteFile { path: r.path.clone(), data: Bytes(content.into_bytes()) }).await;
     }
-    fs::write(&path, content).map_err(io_err)
+    blocking(move || omega_core::fs::write_file(&path, content.as_bytes())).await
 }
 
 /// Creates a new empty file. Fails instead of truncating if the file already exists.
 #[tauri::command]
-pub fn create_file(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+pub async fn create_file(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::CreateFile { root: remote_root(window.label(), &r), path: r.path.clone() }).await;
+    }
     create_file_for(window.label(), path)
 }
 
 fn create_file_for(owner: &str, path: String) -> Result<(), String> {
-    check_new_entry(owner, Path::new(&path))?;
-    if let Some(parent) = Path::new(&path).parent() {
-        fs::create_dir_all(parent).map_err(io_err)?;
-    }
-    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(io_err(e)),
-    }
+    create_file_in(owner_root(owner).as_deref(), &path)
 }
 
 /// Writes binary data sent as base64 (e.g. screenshots from the report dialog).
 #[tauri::command]
-pub fn write_file_base64(path: String, data: String) -> Result<(), String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(err)?;
-    if let Some(parent) = Path::new(&path).parent() {
-        fs::create_dir_all(parent).map_err(io_err)?;
+pub async fn write_file_base64(path: String, data: String) -> Result<(), String> {
+    if let Some(r) = remote::of(&path) {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(err)?;
+        return r.call(Op::WriteFile { path: r.path.clone(), data: Bytes(bytes) }).await;
     }
-    fs::write(&path, bytes).map_err(io_err)
+    blocking(move || omega_core::fs::write_file_base64(&path, &data)).await
 }
 
 #[tauri::command]
-pub fn create_dir(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+pub async fn create_dir(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::CreateDir { root: remote_root(window.label(), &r), path: r.path.clone() }).await;
+    }
     create_dir_for(window.label(), path)
 }
 
 fn create_dir_for(owner: &str, path: String) -> Result<(), String> {
-    check_new_entry(owner, Path::new(&path))?;
-    fs::create_dir_all(&path).map_err(io_err)
+    create_dir_in(owner_root(owner).as_deref(), &path)
 }
 
 #[tauri::command]
-pub fn rename_path(window: tauri::WebviewWindow, from: String, to: String) -> Result<(), String> {
-    rename_path_for(window.label(), from, to)
+pub async fn rename_path(window: tauri::WebviewWindow, from: String, to: String) -> Result<(), String> {
+    match (remote::of(&from), remote::of(&to)) {
+        (Some(a), Some(b)) if a.conn == b.conn => a.call(Op::Rename { root: remote_root(window.label(), &a), from: a.path.clone(), to: b.path }).await,
+        (None, None) => rename_path_for(window.label(), from, to),
+        // Moving between this computer and a server (or two servers) isn't a rename.
+        _ => Err("fs:other_device".into()),
+    }
 }
 
 fn rename_path_for(owner: &str, from: String, to: String) -> Result<(), String> {
-    // symlink_metadata also sees a dangling link, which exists() would report as missing (#98).
-    if fs::symlink_metadata(&to).is_ok() {
-        return Err("fs:exists".into());
-    }
-    check_new_entry(owner, Path::new(&to))?;
-    fs::rename(&from, &to).map_err(io_err)
-}
-
-/// A free path for `name` in `dir`: the name itself, else "stem (2).ext", "stem (3).ext" … (#299).
-fn free_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
-    let first = dir.join(name);
-    if fs::symlink_metadata(&first).is_err() {
-        return first;
-    }
-    // Folders and dotfiles (".env") keep their whole name in front of the number.
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if !is_dir && i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
-    (2..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| fs::symlink_metadata(p).is_err())
-        .unwrap()
-}
-
-/// Copies a file, folder (recursively) or symlink (as a link) from `from` to the new path `to`.
-fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(from)?;
-    if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        return std::os::unix::fs::symlink(fs::read_link(from)?, to);
-        #[cfg(not(unix))]
-        return fs::copy(from, to).map(|_| ());
-    }
-    if meta.is_dir() {
-        fs::create_dir(to)?;
-        for e in fs::read_dir(from)? {
-            let e = e?;
-            copy_entry(&e.path(), &to.join(e.file_name()))?;
-        }
-        return Ok(());
-    }
-    fs::copy(from, to).map(|_| ())
+    rename_in(owner_root(owner).as_deref(), &from, &to)
 }
 
 fn copy_into_for(owner: &str, sources: Vec<String>, dir: String) -> Result<Vec<String>, String> {
-    let dir = PathBuf::from(dir);
-    if !dir.is_dir() {
-        return Err("fs:not_dir".into());
-    }
-    let real_dir = dir.canonicalize().map_err(io_err)?;
-    let mut out = Vec::new();
-    for src in sources {
-        let from = PathBuf::from(&src);
-        let meta = fs::symlink_metadata(&from).map_err(io_err)?;
-        let Some(name) = from.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
-        // A folder can't be copied into itself or one of its subfolders.
-        if meta.is_dir() && from.canonicalize().is_ok_and(|f| real_dir.starts_with(f)) {
-            return Err("fs:into_itself".into());
-        }
-        let to = free_target(&dir, &name, meta.is_dir());
-        check_new_entry(owner, &to)?;
-        copy_entry(&from, &to).map_err(io_err)?;
-        out.push(crate::env::norm(&to));
-    }
-    Ok(out)
+    copy_into_in(owner_root(owner).as_deref(), sources, &dir)
 }
 
 /// Copies files and folders into `dir`, under a free name each; returns the new paths (#299).
 #[tauri::command]
 pub async fn copy_into(window: tauri::WebviewWindow, sources: Vec<String>, dir: String) -> Result<Vec<String>, String> {
+    if let Some(r) = remote::of(&dir) {
+        let mut on_server = Vec::new();
+        for s in &sources {
+            match remote::of(s) {
+                Some(sr) if sr.conn == r.conn => on_server.push(sr.path),
+                // Copying across machines would need an upload; not supported yet.
+                _ => return Err("fs:other_device".into()),
+            }
+        }
+        let out: Vec<String> = r.call(Op::CopyInto { root: remote_root(window.label(), &r), sources: on_server, dir: r.path.clone() }).await?;
+        return Ok(out.iter().map(|p| r.local(p)).collect());
+    }
+    if sources.iter().any(|s| remote::of(s).is_some()) {
+        return Err("fs:other_device".into());
+    }
     let owner = window.label().to_string();
-    tauri::async_runtime::spawn_blocking(move || copy_into_for(&owner, sources, dir))
-        .await
-        .map_err(|e| e.to_string())?
+    blocking(move || copy_into_for(&owner, sources, dir)).await
 }
 
 /// Writes base64 bytes as a new file `name` in `dir` (a free name if taken); returns its path.
 #[tauri::command]
-pub fn create_file_base64(window: tauri::WebviewWindow, dir: String, name: String, data: String) -> Result<String, String> {
+pub async fn create_file_base64(window: tauri::WebviewWindow, dir: String, name: String, data: String) -> Result<String, String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(err)?;
-    let to = free_target(Path::new(&dir), &name, false);
-    check_new_entry(window.label(), &to)?;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&to)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
-        .map_err(io_err)?;
-    Ok(crate::env::norm(&to))
+    if let Some(r) = remote::of(&dir) {
+        let p: String = r.call(Op::CreateFileBytes { root: remote_root(window.label(), &r), dir: r.path.clone(), name, data: Bytes(bytes) }).await?;
+        return Ok(r.local(&p));
+    }
+    create_file_bytes_in(owner_root(window.label()).as_deref(), &dir, &name, &bytes)
 }
 
 #[tauri::command]
-pub fn delete_path(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) }.map_err(io_err)
+pub async fn delete_path(path: String) -> Result<(), String> {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::Delete { path: r.path.clone() }).await;
+    }
+    blocking(move || omega_core::fs::delete_path(&path)).await
 }
 
 #[tauri::command]
-pub fn path_exists(path: String) -> bool {
-    Path::new(&path).exists()
+pub async fn path_exists(path: String) -> bool {
+    if let Some(r) = remote::of(&path) {
+        return r.call(Op::Exists { path: r.path.clone() }).await.unwrap_or(false);
+    }
+    omega_core::fs::path_exists(&path)
 }
 
 #[tauri::command]
@@ -432,103 +218,25 @@ pub fn home_dir() -> String {
 /// All files below `root` (relative paths), skipping VCS/dependency/build folders. Capped for huge trees.
 #[tauri::command]
 pub async fn list_files(root: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || Ok(collect_files(&root, 50_000)))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-/// The walk behind `list_files`, stopping after `cap` files. The result is always sorted.
-fn collect_files(root: &str, cap: usize) -> Vec<String> {
-    walk_files(root, cap, &|_, _| true, &|| false, None).unwrap_or_default().0
-}
-
-/// The same walk for a Code Together guest: symlinked folders aren't entered (what they point to
-/// inside the project is listed under its real path), a symlinked file only counts if `keep` allows
-/// it. `None` if `stop` ended the walk. The flag says whether the cap or `deadline` left files out.
-pub(crate) fn collect_guest_files(root: &str, cap: usize, keep: &dyn Fn(&Path) -> bool, stop: &dyn Fn() -> bool, deadline: std::time::Instant) -> Option<(Vec<String>, bool)> {
-    let (mut files, late) = walk_files(root, cap.saturating_add(1), &|path, is_dir| !is_dir && keep(path), stop, Some(deadline))?;
-    let truncated = late && files.len() <= cap || files.len() > cap;
-    files.truncate(cap);
-    Some((files, truncated))
-}
-
-/// `keep_link(path, is_dir)` decides whether a symlink is followed or listed.
-fn walk_files(root: &str, cap: usize, keep_link: &dyn Fn(&Path, bool) -> bool, stop: &dyn Fn() -> bool, deadline: Option<std::time::Instant>) -> Option<(Vec<String>, bool)> {
-    const SKIP: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".idea", "build", "dist", ".gradle", ".mypy_cache", ".pytest_cache", ".cache"];
-    let base = PathBuf::from(root);
-    let mut out = Vec::new();
-    // Symlinks are followed, but every real directory is visited only once (tracked by its
-    // canonical path), so loops and webs of links can't make the walk explode. Entries are
-    // walked in sorted order, and symlinked folders are deferred until all real folders are
-    // done, so a folder inside the root appears under its real path and links only add what
-    // isn't reachable otherwise. Only symlinks are canonicalized: a real directory's canonical path is
-    // its parent's plus its name. If canonicalizing fails (RAM disks, network or shared
-    // folders), the raw path stands in.
-    let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
-    let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![(base.clone(), base_canon)];
-    let mut deferred = std::collections::VecDeque::new();
-    let mut capped = false;
-    'walk: loop {
-        if stop() {
-            return None;
-        }
-        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
-            capped = true;
-            break;
-        }
-        let Some((dir, canon)) = stack.pop().or_else(|| deferred.pop_front()) else { break };
-        if !visited.insert(canon.clone()) {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        let (mut subdirs, mut links) = (Vec::new(), Vec::new());
-        for e in entries {
-            let name = e.file_name().to_string_lossy().to_string();
-            let Ok(mut ft) = e.file_type() else { continue };
-            let link = ft.is_symlink();
-            if link {
-                // Broken links are skipped.
-                let Ok(m) = fs::metadata(e.path()) else { continue };
-                ft = m.file_type();
-                if !keep_link(&e.path(), ft.is_dir()) {
-                    continue;
-                }
-            }
-            if ft.is_dir() {
-                if !SKIP.contains(&name.as_str()) && !(name.starts_with('.') && name != ".github") {
-                    let c = if link { e.path().canonicalize().unwrap_or_else(|_| e.path()) } else { canon.join(e.file_name()) };
-                    if !visited.contains(&c) {
-                        if link { links.push((e.path(), c)) } else { subdirs.push((e.path(), c)) }
-                    }
-                }
-            } else if ft.is_file() {
-                if let Ok(rel) = e.path().strip_prefix(&base) {
-                    out.push(crate::env::norm(rel));
-                }
-                if out.len() >= cap {
-                    // Stop the walk, but still sort what was collected.
-                    break 'walk;
-                }
-            }
-        }
-        stack.extend(subdirs.into_iter().rev());
-        deferred.extend(links);
+    if let Some(r) = remote::of(&root) {
+        return r.call(Op::ListFiles { root: r.path.clone() }).await;
     }
-    out.sort();
-    Some((out, capped))
+    blocking(move || Ok(collect_files(&root, 50_000))).await
 }
 
 // ------------------------------------------------------------------ file watcher
 
-/// One watcher per window, on that window's project.
-static WATCHERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, notify::RecommendedWatcher>>> = std::sync::LazyLock::new(Default::default);
+/// One watcher per window, on that window's project: a local one, or a watch id on an agent.
+enum Watch {
+    Local(#[allow(dead_code)] notify::RecommendedWatcher),
+    Remote(#[allow(dead_code)] remote::WatchHandle),
+}
+
+static WATCHERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Watch>>> = std::sync::LazyLock::new(Default::default);
 
 /// The project folder open in a window.
 pub fn root_of(owner: &str) -> Option<PathBuf> {
-    ROOTS.lock().ok()?.get(owner).cloned()
+    owner_root(owner)
 }
 
 /// The window is gone: stops its watcher and forgets its project.
@@ -542,9 +250,9 @@ pub fn forget_window(owner: &str) {
 }
 
 #[derive(Serialize, Clone)]
-struct FsChanged {
-    dirs: Vec<String>,
-    files: Vec<String>,
+pub(crate) struct FsChanged {
+    pub dirs: Vec<String>,
+    pub files: Vec<String>,
 }
 
 /// Watches the open folder recursively and emits `fs-changed` (debounced) with
@@ -553,24 +261,14 @@ struct FsChanged {
 ///  - `files`: every file whose content or existence changed (e.g. to recompile LaTeX when an
 ///    included file was edited outside the editor).
 /// Changes inside HIDDEN folders (.git, node_modules, target, …) are ignored.
-/// Calling it again replaces the previous watch; `None` stops watching.
-/// Whether a changed path sits in a skipped folder inside the project. Folders above the project
-/// don't count: a project in `~/target/app` still gets live updates.
-fn hidden_below(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).unwrap_or(path).components().any(|c| HIDDEN.contains(&c.as_os_str().to_string_lossy().as_ref()))
-}
-
+/// Calling it again replaces the previous watch; `None` stops watching. A remote folder is
+/// watched by its agent, which sends the same batches.
 #[tauri::command]
-pub fn watch_dir(app: tauri::AppHandle, window: tauri::WebviewWindow, path: Option<String>) -> Result<(), String> {
-    use notify::{EventKind, RecursiveMode, Watcher};
-    use std::collections::BTreeSet;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
+pub async fn watch_dir(app: tauri::AppHandle, window: tauri::WebviewWindow, path: Option<String>) -> Result<(), String> {
     let owner = window.label().to_string();
     crate::windows::set_root(&app, &owner, path.as_deref());
-    let mut watchers = WATCHERS.lock().map_err(err)?;
-    watchers.remove(&owner); // drops (stops) the old watcher, which also ends its debounce thread
+    // Dropping the old entry stops its watcher (locally) or unwatches it on the agent.
+    WATCHERS.lock().map_err(err)?.remove(&owner);
     if let Ok(mut roots) = ROOTS.lock() {
         match &path {
             Some(p) => roots.insert(owner.clone(), PathBuf::from(p)),
@@ -578,6 +276,23 @@ pub fn watch_dir(app: tauri::AppHandle, window: tauri::WebviewWindow, path: Opti
         };
     }
     let Some(path) = path else { return Ok(()) };
+    let watch = match remote::of(&path) {
+        Some(r) => Watch::Remote(r.watch(app.clone(), owner.clone()).await?),
+        None => Watch::Local(watch_local(app, owner.clone(), path.clone())?),
+    };
+    // A newer watch_dir for this window may have run while the agent answered; that one wins.
+    let current = ROOTS.lock().ok().and_then(|r| r.get(&owner).cloned());
+    if current == Some(PathBuf::from(&path)) {
+        WATCHERS.lock().map_err(err)?.insert(owner, watch);
+    }
+    Ok(())
+}
+
+fn watch_local(app: tauri::AppHandle, owner: String, path: String) -> Result<notify::RecommendedWatcher, String> {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     // (path, structural): structural = created/removed/renamed, i.e. the parent listing changed.
     let (tx, rx) = mpsc::channel::<(PathBuf, bool)>();
@@ -597,7 +312,6 @@ pub fn watch_dir(app: tauri::AppHandle, window: tauri::WebviewWindow, path: Opti
     })
     .map_err(err)?;
     watcher.watch(Path::new(&path), RecursiveMode::Recursive).map_err(err)?;
-    watchers.insert(owner.clone(), watcher);
 
     std::thread::spawn(move || {
         // Blocks until the first change; ends when the watcher (sender) is dropped.
@@ -623,12 +337,36 @@ pub fn watch_dir(app: tauri::AppHandle, window: tauri::WebviewWindow, path: Opti
             crate::windows::emit(&app, &owner, "fs-changed", FsChanged { dirs: dirs.into_iter().collect(), files: files.into_iter().collect() });
         }
     });
-    Ok(())
+    Ok(watcher)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    // The commands are async (a remote path waits for the server); local paths run these.
+    fn list_dir(p: String) -> Result<Vec<Entry>, String> {
+        omega_core::fs::list_dir(&p)
+    }
+    fn delete_path(p: String) -> Result<(), String> {
+        omega_core::fs::delete_path(&p)
+    }
+    fn write_file_base64(p: String, d: String) -> Result<(), String> {
+        omega_core::fs::write_file_base64(&p, &d)
+    }
+    fn read_file(p: String) -> Result<String, String> {
+        omega_core::fs::read_file(&p)
+    }
+    fn file_info(p: String) -> Result<FileInfo, String> {
+        omega_core::fs::file_info(&p)
+    }
+    fn read_file_head(p: String) -> Result<FileHead, String> {
+        omega_core::fs::read_file_head(&p)
+    }
+    fn write_file(p: String, c: String) -> Result<(), String> {
+        omega_core::fs::write_file(&p, c.as_bytes())
+    }
     use std::io::Write;
 
     #[test]

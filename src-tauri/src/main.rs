@@ -7,5 +7,9 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    // Started by ssh to ask for a password: answer and exit before anything else starts.
+    if let Some(code) = ide_lib::askpass_main() {
+        std::process::exit(code);
+    }
     ide_lib::run()
 }
