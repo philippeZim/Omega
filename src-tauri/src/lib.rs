@@ -24,6 +24,12 @@ mod windows;
 mod recovery;
 mod cli;
 mod launcher;
+mod remote;
+
+/// `ssh` runs Omega as its askpass program (see `remote::askpass`); returns its exit code then.
+pub fn askpass_main() -> Option<i32> {
+    remote::askpass::client_main()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -198,6 +204,14 @@ pub fn run() {
             proc::proc_kill,
             proc::install_server,
             jdtls::jdtls_runtime,
+            remote::ssh_connections,
+            remote::ssh_save,
+            remote::ssh_delete,
+            remote::ssh_config_hosts,
+            remote::ssh_connected,
+            remote::ssh_connect,
+            remote::ssh_disconnect,
+            remote::ssh_askpass_reply,
         ])
         .build({
             let mut ctx = tauri::generate_context!();
@@ -216,6 +230,7 @@ pub fn run() {
                     instance::withdraw();
                     lang_shadow::cleanup();
                     cli::cleanup();
+                    remote::cleanup();
                 }
                 // Finder or `open`: files and folders dropped on the app.
                 #[cfg(target_os = "macos")]
