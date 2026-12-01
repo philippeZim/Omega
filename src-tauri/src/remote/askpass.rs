@@ -119,6 +119,8 @@ struct PromptEvent {
     prompt: String,
     /// A yes/no question (unknown host key) rather than a secret.
     confirm: bool,
+    /// ssh asks again in the same run: the last answer was wrong.
+    retry: bool,
 }
 
 /// Whether ssh asks a yes/no question rather than for a secret.
@@ -146,23 +148,25 @@ fn answer(ask: &Ask) -> Option<String> {
         return Some(String::new());
     }
     let confirm = is_confirm(&ask.prompt, &ask.kind);
-    let (app, owner, label) = {
+    let (app, owner, label, retry) = {
         let mut sessions = SESSIONS.lock().ok()?;
         let s = sessions.get_mut(&ask.session)?;
+        let mut retry = false;
         if !confirm {
             if let Some((a, used)) = s.cache.get_mut(&ask.prompt) {
                 if *used != ask.run {
                     *used = ask.run;
                     return Some(a.clone());
                 }
+                retry = true;
             }
         }
-        (s.app.clone(), s.owner.clone(), s.label.clone())
+        (s.app.clone(), s.owner.clone(), s.label.clone(), retry)
     };
     let req = NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
     REPLIES.lock().ok()?.insert(req, tx);
-    crate::windows::emit(&app, &owner, "ssh-askpass", PromptEvent { req, conn: label, prompt: ask.prompt.clone(), confirm });
+    crate::windows::emit(&app, &owner, "ssh-askpass", PromptEvent { req, conn: label, prompt: ask.prompt.clone(), confirm, retry });
     let reply = rx.recv_timeout(WAIT).ok().flatten();
     REPLIES.lock().ok()?.remove(&req);
     let reply = reply?;

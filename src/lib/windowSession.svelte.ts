@@ -9,13 +9,18 @@ import type { Mode } from "./modes";
 import { listen } from "./windowEvents";
 import { pruneWindows, unscopedStorage } from "./windowStorage";
 import { restoreRecovery } from "./recovery.svelte";
+import { ensureConnected } from "./remote/ssh.svelte";
 
 const KEY = "session";
 
 async function restoreTabs(saved: Session) {
   // Opening a file switches to its mode; the window comes back in the mode it was in.
   const mode = app.mode as Mode;
-  for (const f of saved.files) if (await fsApi.exists(f).catch(() => false)) await openFile(f, true);
+  for (const f of saved.files) {
+    // A file on an SSH server waits for its connection (#312); it's skipped if that fails.
+    if (!(await ensureConnected(f))) continue;
+    if (await fsApi.exists(f).catch(() => false)) await openFile(f, true);
+  }
   if (saved.layout && restoreGroups(saved.layout)) return;
   const active = app.tabs.find((t) => (t.path ?? t.viewOf) === saved.active);
   if (active) activate(active.id);

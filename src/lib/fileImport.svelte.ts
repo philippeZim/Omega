@@ -3,10 +3,11 @@
  * clipboard (files copied in a file manager, or an image such as a screenshot). The explorer's own
  * "Copy" puts its files on the clipboard the same way, so they paste back here or into a file manager.
  */
+import { isSshPath } from "./remote/ssh.svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { readImage } from "@tauri-apps/plugin-clipboard-manager";
+import { readImage, readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { fsApi, dirname, basename } from "./api";
 import { fsErrorText } from "./fsError";
 import { app } from "./state.svelte";
@@ -82,8 +83,17 @@ function base64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
+/** Explorer paths on an SSH server last copied with `copyToClipboard`. */
+let copiedRemote: string[] | null = null;
+
 /** Pastes the clipboard into `dir`: copied files, else an image as a new PNG. */
 export async function pasteInto(dir: string) {
+  // Files of an SSH server were copied inside Omega; they count while the clipboard still holds their paths.
+  if (copiedRemote) {
+    const text = await readText().catch(() => null);
+    if (text === copiedRemote.join("\n")) return void (await importFiles(copiedRemote, dir));
+    copiedRemote = null;
+  }
   const files = await invoke<string[]>("clipboard_files").catch(() => [] as string[]);
   if (files.length) return void (await importFiles(files, dir));
   const png = await clipboardImagePng();
@@ -99,8 +109,10 @@ export async function pasteInto(dir: string) {
 
 /** "Copy" in the explorer: the file goes on the clipboard as a file (pastes in file managers too). */
 export async function copyToClipboard(paths: string[]) {
-  const ok = await invoke<boolean>("clipboard_set_files", { paths }).catch(() => false);
-  if (!ok) await navigator.clipboard.writeText(paths.join("\n")).catch(() => {});
+  // A file manager can't take files on an SSH server (#312): Omega remembers them, the clipboard gets their paths.
+  copiedRemote = paths.some(isSshPath) ? paths : null;
+  const ok = !copiedRemote && (await invoke<boolean>("clipboard_set_files", { paths }).catch(() => false));
+  if (!ok) await writeText(paths.join("\n")).catch(() => navigator.clipboard.writeText(paths.join("\n")).catch(() => {}));
   ui.toast(paths.length === 1 ? t("app.import.onClipboard", { name: basename(paths[0]) }) : t("app.import.onClipboardN", { n: paths.length }));
 }
 

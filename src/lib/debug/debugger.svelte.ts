@@ -1,4 +1,5 @@
 /** Debug controller: drives DAP sessions and keeps the shared store in sync. */
+import { isSshPath } from "../remote/ssh.svelte";
 import { backendErrorText } from "../backendError";
 import { DapSession } from "./dap";
 import { planFor, type Plan } from "./adapters";
@@ -149,6 +150,8 @@ export async function startDebugging() {
   if (r) return r.start();
   const tab = activeTab();
   if (!tab?.path) return ui.toast(t("code.dbg.saveFirst"), "error");
+  // Debugging on an SSH server comes later (#315).
+  if (isSshPath(tab.path)) return ui.toast(t("remote.unsupported"), "error");
   quiet = false;
   await startFile(tab.path, "", false);
 }

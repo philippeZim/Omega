@@ -4,6 +4,7 @@ version = "0.2.2"
 description = "Code shared by Omega and omega-agent: file operations and the remote protocol"
 license = "GPL-3.0-or-later"
 edition = "2024"
+publish = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

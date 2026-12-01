@@ -8,6 +8,7 @@ import { onGlobalChange } from "./windowStorage";
 import { newWindow } from "./windowActions";
 import { candidates, formatKey, normalize } from "./keys";
 import { EDITOR_COMMANDS, type CommandGroup } from "./editorCommands";
+import { openManager, isSshPath } from "./remote/ssh.svelte";
 import { KEYMAPS, type KeymapId } from "./keymaps";
 import { t, type Key } from "./i18n/index.svelte";
 import * as ed from "./editor";
@@ -87,6 +88,7 @@ const APP_COMMANDS: CommandDef[] = [
   // A guest's new file goes into the host's project, so it's shared and saved there (#133).
   { id: "file.new", group: "files", keys: ["Mod-n"], run: () => newFileInSession() },
   { id: "file.openFolder", group: "files", keys: ["Mod-o"], run: openFolder },
+  { id: "remote.open", group: "files", keys: [], run: () => openManager() },
   { id: "window.new", group: "window", keys: ["Mod-Alt-n"], run: () => void newWindow(), inTerminal: true },
   { id: "file.save", group: "files", keys: ["Mod-s"], run: () => save() },
   { id: "file.saveAs", group: "files", keys: ["Mod-Shift-s"], run: () => save(app.activeId, true) },
@@ -117,7 +119,7 @@ const APP_COMMANDS: CommandDef[] = [
   { id: "git.publish", group: "git", keys: [], run: () => publishGitHub() },
   { id: "git.blame", group: "git", keys: [], run: () => setGitBlame(!blameSettings.enabled) },
   { id: "collab.open", group: "collab", keys: ["Mod-Shift-c"], run: () => (collab.open = !collab.open), inTerminal: false },
-  { id: "collab.host", group: "collab", keys: [], run: () => { if (blockedAsGuest()) return; collab.open = true; if (!blockedWhileHosting()) startHosting(); } },
+  { id: "collab.host", group: "collab", keys: [], run: () => { if (blockedAsGuest()) return; collab.open = true; if (!blockedWhileHosting() && !isSshPath(app.root)) startHosting(); } },
   { id: "collab.join", group: "collab", keys: [], run: () => { if (!blockedAsGuest() && !blockedWhileHosting()) return joinFromClipboard(); } },
   { id: "collab.approve", group: "collab", keys: [], run: () => approveNext(), when: () => collab.requests.length > 0 },
   { id: "ai.claude", group: "ai", keys: [], run: async () => (await import("./ai/ide.svelte")).startAgent("claude") },
