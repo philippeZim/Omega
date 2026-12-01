@@ -222,10 +222,8 @@ export function newTerminal(cwd: string | null, kind: TermKind = "shell", title?
       navigator.clipboard.writeText(term.getSelection());
       return false;
     }
-    if (IS_MAC && e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v") {
-      navigator.clipboard.readText().then((t) => typeInto(id, t));
-      return false;
-    }
+    // Cmd+V is not handled here: the native paste event reaches xterm by itself. Reading the clipboard
+    // via the API as well made WebKit show a "Paste" bubble and inserted the text twice.
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       navigator.clipboard.writeText(term.getSelection());
       return false;
