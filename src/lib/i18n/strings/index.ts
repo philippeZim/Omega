@@ -7,9 +7,10 @@ import * as git from "./git";
 import * as code from "./code";
 import * as ai from "./ai";
 import * as tools from "./tools";
+import * as remote from "./remote";
 
-const areas = [common, help, commands, app, git, code, ai, tools];
-type En = typeof common.en & typeof help.en & typeof commands.en & typeof app.en & typeof git.en & typeof code.en & typeof ai.en & typeof tools.en;
+const areas = [common, help, commands, app, git, code, ai, tools, remote];
+type En = typeof common.en & typeof help.en & typeof commands.en & typeof app.en & typeof git.en & typeof code.en & typeof ai.en & typeof tools.en & typeof remote.en;
 const merge = (k: "en" | "de" | "fr") => Object.assign({}, ...areas.map((a) => a[k])) as En;
 
 export const dictionaries = { en: merge("en"), de: merge("de"), fr: merge("fr") };

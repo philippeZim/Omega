@@ -14,6 +14,7 @@
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
   import { ui } from "../lib/ui.svelte";
   import { app } from "../lib/state.svelte";
+  import { isSshPath } from "../lib/remote/ssh.svelte";
   import { share, follow } from "../lib/collab/share.svelte";
   import { capabilityLabel } from "../lib/collab/rpc.svelte";
   import { requestCapability, requestStartCapability } from "../lib/collab/guestShell.svelte";
@@ -56,7 +57,9 @@
 
   {#if !collab.role}
     <p class="desc">{t("ai.collab.desc")}</p>
-    <button class="btn primary wide" onclick={startHosting} disabled={busy}>{t("ai.collab.start")}</button>
+    <!-- Sharing a folder on an SSH server comes with #316. -->
+    <button class="btn primary wide" onclick={startHosting} disabled={busy || isSshPath(app.root)} title={isSshPath(app.root) ? t("remote.unsupported") : undefined}>{t("ai.collab.start")}</button>
+    {#if isSshPath(app.root)}<p class="desc">{t("remote.unsupported")}</p>{/if}
     <div class="or"><span>{t("ai.collab.or")}</span></div>
     <div class="joinrow">
       <input bind:this={codeInput} placeholder={t("ai.collab.pasteTicket")} bind:value={code} spellcheck="false" onkeydown={(e) => e.key === "Enter" && code.trim() && join(code)} />

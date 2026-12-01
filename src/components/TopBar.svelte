@@ -35,21 +35,52 @@
   function projectMenu(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const home = localStorage.getItem("homeDir") ?? "";
-    const pretty = (p: string) => (home && p.startsWith(home) ? "~" + p.slice(home.length) : p);
+    const pretty = (p: string) => (isSshPath(p) ? displayPath(p) : home && p.startsWith(home) ? "~" + p.slice(home.length) : p);
     const recents = recentFolders.filter((f) => f !== app.root).slice(0, 8);
     ui.openMenu(new MouseEvent("contextmenu", { clientX: r.left, clientY: r.bottom + 8 }), [
       { label: t("app.newWindow"), shortcut: shortcutLabel("window.new"), action: () => void newWindow() },
       { separator: true, label: "" },
       { label: t("app.openFolder") + "…", shortcut: shortcutLabel("file.openFolder"), action: openFolder },
+      { label: t("remote.open") + "…", action: openManager },
       { label: t("app.newProject") + "…", action: openNewProject },
       { label: t("app.cloneRepo"), action: cloneRepo },
-      ...(app.root && !git.repo ? [{ label: t("app.initRepo"), action: initRepo }] : []),
-      ...(app.root ? [{ label: t("app.publishGitHub"), action: publishGitHub }] : []),
-      ...(recents.length ? [{ separator: true, label: "" }, ...recents.map((f) => ({ label: pretty(f), action: async () => ((await fsApi.exists(f)) ? setRoot(f) : ui.toast(t("app.folderGone"), "error")) }))] : []),
+      // Git doesn't run on an SSH server yet (#314).
+      ...(app.root && !git.repo && !isSshPath(app.root) ? [{ label: t("app.initRepo"), action: initRepo }] : []),
+      ...(app.root && !isSshPath(app.root) ? [{ label: t("app.publishGitHub"), action: publishGitHub }] : []),
+      ...(recents.length ? [{ separator: true, label: "" }, ...recents.map((f) => ({ label: pretty(f), action: () => openRecent(f) }))] : []),
       ...(app.root ? [{ separator: true, label: "" }, { label: t("app.closeFolder"), action: () => setRoot(null) }] : []),
     ]);
   }
   fsApi.homeDir().then((h) => localStorage.setItem("homeDir", h));
+
+  /** A recent folder; one on an SSH server connects first (#312). */
+  async function openRecent(f: string) {
+    if (isSshPath(f)) {
+      const id = sshParts(f)?.id;
+      if (!id || !connById(id)) return ui.toast(t("remote.err.unknown"), "error");
+      try {
+        await connect(id);
+      } catch (e) {
+        return ui.toast(t("remote.connectFailed", { name: connLabel(connById(id), id), error: String(e) }), "error");
+      }
+    }
+    if (await fsApi.exists(f)) setRoot(f);
+    else ui.toast(t("app.folderGone"), "error");
+  }
+
+  // The project's SSH connection: a chip with its state next to the folder name.
+  const sshRoot = $derived(isSshPath(app.root) ? sshParts(app.root) : null);
+  function sshMenu(e: MouseEvent) {
+    if (!sshRoot) return;
+    const id = sshRoot.id;
+    const up = ssh.state[id] === "connected";
+    ui.openMenu(below(e), [
+      up ? { label: t("remote.disconnect"), action: () => void disconnect(id) } : { label: t("remote.reconnect"), action: () => void connect(id).catch((err) => ui.toast(t("remote.connectFailed", { name: connLabel(connById(id), id), error: String(err) }), "error")) },
+      { label: t("remote.manage"), action: openManager },
+      { separator: true, label: "" },
+      { label: t("app.closeFolder"), action: () => setRoot(null) },
+    ]);
+  }
   import { ui } from "../lib/ui.svelte";
   import { report } from "../lib/report.svelte";
   import { MODES } from "../lib/modes";
@@ -62,6 +93,7 @@
   import { share } from "../lib/collab/share.svelte";
   import { focusTerm } from "../lib/terminal.svelte";
   import { showView, toggleView, isShown, toggleZone, zoneShown } from "../lib/layout.svelte";
+  import { ssh, isSshPath, sshParts, displayPath, connById, connLabel, connect, disconnect, openManager } from "../lib/remote/ssh.svelte";
 
   function toggleTerminalPanel() {
     toggleView("terminal");
@@ -101,10 +133,16 @@
     <button class="ghost" title={withShortcut(t("app.sidebar"), "app.sidebar")} class:on={zoneShown("left")} onclick={() => toggleZone("left")} aria-label={t("app.sidebar")}>
       <svg width="16" height="16" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.3"/></svg>
     </button>
-    <button class="title" onclick={projectMenu} title={app.root ?? t("app.openFolder")}>
+    <button class="title" onclick={projectMenu} title={app.root ? displayPath(app.root) : t("app.openFolder")}>
       <span class="name">{collab.role === "guest" && collab.status === "connected" ? t("app.hostSuffix", { name: share.hostRoot || t("app.project") }) : app.root ? basename(app.root) : t("app.noFolder")}</span>
       <svg width="9" height="9" viewBox="0 0 10 10"><path d="M2.5 3.8L5 6.3l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </button>
+    {#if sshRoot}
+      <button class="ssh" class:off={ssh.state[sshRoot.id] !== "connected"} class:busy={ssh.state[sshRoot.id] === "connecting"} onclick={sshMenu} title={ssh.error[sshRoot.id] || t("remote.status", { name: connLabel(connById(sshRoot.id), sshRoot.id) })}>
+        <span class="dot"></span>
+        <span>{t("remote.status", { name: connLabel(connById(sshRoot.id), sshRoot.id) })}</span>
+      </button>
+    {/if}
     {#if git.repo && git.branch}
       <button class="branch" onclick={branchMenu} title={t("app.branchTitle")}>
         <svg width="12" height="12" viewBox="0 0 16 16"><circle cx="4" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="4" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M4 5.3v5.4M12 6.8c0 3-4 2.5-7.2 4.4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
@@ -195,6 +233,12 @@
   .title svg { color: var(--label-3); }
   .branch { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; color: var(--label-2); max-width: 220px; transition: background 0.15s; }
   .branch:hover { background: var(--fill-hover); color: var(--label); }
+  .ssh { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; color: var(--label-2); max-width: 200px; flex-shrink: 1; min-width: 0; transition: background 0.15s; }
+  .ssh:hover { background: var(--fill-hover); color: var(--label); }
+  .ssh span:not(.dot) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ssh .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--green); transition: background 0.2s; }
+  .ssh.off .dot { background: var(--red); }
+  .ssh.busy .dot { background: var(--orange, #e0a030); }
   .branch span:not(.ab):not(.dirty) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .branch .ab { font-size: 11px; color: var(--accent); }
   .branch .dirty { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }

@@ -33,8 +33,12 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.93
-# Omega's own crate.
-exceptions = [{ allow = ["GPL-3.0-or-later"], crate = "ide" }]
+# Omega's own crates.
+exceptions = [
+  { allow = ["GPL-3.0-or-later"], crate = "ide" },
+  { allow = ["GPL-3.0-or-later"], crate = "omega-core" },
+  { allow = ["GPL-3.0-or-later"], crate = "omega-agent" },
+]
 
 [bans]
 # Tauri's dependency tree contains many duplicate versions that Omega can't influence.

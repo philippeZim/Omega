@@ -6,6 +6,7 @@ import * as ed from "../editor";
 import { fsApi, dirname } from "../api";
 import { ui } from "../ui.svelte";
 import { t } from "../i18n/index.svelte";
+import { isSshPath } from "../remote/ssh.svelte";
 import { activeRemote, type RemoteQuery, type RemoteSearch, type ReplaceReport } from "./remote";
 
 export interface Hit {
@@ -154,6 +155,12 @@ export function runSearch(delay = 100) {
     const opts = searchOpts();
     if (find.scope === "open" && !opts.files.length) {
       find.running = false;
+      return;
+    }
+    // Searching files on an SSH server comes with #314; until then say so instead of "no results".
+    if (isSshPath(root) || opts.files.some(isSshPath)) {
+      find.running = false;
+      find.error = t("remote.unsupported");
       return;
     }
     currentId = nextSearchId();

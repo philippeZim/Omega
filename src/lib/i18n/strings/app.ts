@@ -288,9 +288,11 @@ export const en = {
   "app.viewer.guestPdf": "PDFs from the shared project aren't available for guests.",
   "app.viewer.guestImage": "This image isn't available for guests. It may be too large, in an unsupported format, or no longer there.",
   "app.fsErr.not_file": "\"{name}\" is not a regular file",
+  "app.fsErr.other_device": "\"{name}\" can't be moved or copied between this computer and a server yet",
 };
 export const de: Record<keyof typeof en, string> = {
   "app.fsErr.into_itself": "Ein Ordner kann nicht in sich selbst kopiert werden („{name}“)",
+  "app.fsErr.other_device": "„{name}“ kann noch nicht zwischen diesem Computer und einem Server verschoben oder kopiert werden",
   "app.import.copy": "Kopieren",
   "app.import.paste": "Einfügen",
   "app.import.copiedOne": "„{name}“ hinzugefügt",
@@ -576,6 +578,7 @@ export const de: Record<keyof typeof en, string> = {
 };
 export const fr: Record<keyof typeof en, string> = {
   "app.fsErr.into_itself": "Un dossier ne peut pas être copié dans lui-même (« {name} »)",
+  "app.fsErr.other_device": "« {name} » ne peut pas encore être déplacé ou copié entre cet ordinateur et un serveur",
   "app.import.copy": "Copier",
   "app.import.paste": "Coller",
   "app.import.copiedOne": "« {name} » ajouté",

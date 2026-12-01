@@ -19,6 +19,8 @@
   import { showView, focusView, isOverlay, zoneShown, closeOverlays } from "./lib/layout.svelte";
   import { refs } from "./lib/code/references.svelte";
   import NewProjectDialog from "./components/NewProjectDialog.svelte";
+  import SshDialog from "./components/SshDialog.svelte";
+  import SshPrompt from "./components/SshPrompt.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import FindInFiles from "./components/FindInFiles.svelte";
   import Tooltip from "./components/Tooltip.svelte";
@@ -137,6 +139,8 @@
   <CommandPalette />
 {/if}
 <NewProjectDialog />
+<SshDialog />
+<SshPrompt />
 {#if report.open}
   <ReportDialog />
 {/if}

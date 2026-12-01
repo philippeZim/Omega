@@ -50,14 +50,22 @@ export const fsApi = {
 
 /** Normalises an OS path for the frontend: "/" separators ("C:\\x" → "C:/x"). */
 export const normPath = (p: string) => (/^[A-Za-z]:[\\/]|^\\\\/.test(p) ? p.replace(/\\/g, "/") : p);
-/** "/" or a Windows drive root like "C:/". */
-export const isRoot = (p: string) => p === "/" || /^[A-Za-z]:\/?$/.test(p);
-/** Absolute path (POSIX "/x" or Windows "C:/x"). */
-export const isAbsolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
+/** The connection part of an SSH remote path ("ssh://<id>"), or null for other paths (#312). */
+const sshPrefix = (p: string) => /^ssh:\/\/[A-Za-z0-9_-]+/.exec(p)?.[0] ?? null;
+/** "/" or a Windows drive root like "C:/", also on an SSH server ("ssh://id/", "ssh://id/C:/"). */
+export const isRoot = (p: string) => {
+  const pre = sshPrefix(p);
+  if (pre) p = p.slice(pre.length) || "/";
+  return p === "/" || /^\/?[A-Za-z]:\/?$/.test(p) && (!!pre || !p.startsWith("/"));
+};
+/** Absolute path (POSIX "/x", Windows "C:/x" or an SSH remote path "ssh://id/x"). */
+export const isAbsolute = (p: string) => p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p) || !!sshPrefix(p);
 export const basename = (p: string) => p.split("/").filter(Boolean).pop() ?? p;
 export const dirname = (p: string) => {
   const d = p.replace(/\/[^/]+\/?$/, "");
   if (/^[A-Za-z]:$/.test(d)) return d + "/";
+  const pre = sshPrefix(p);
+  if (pre && (d.length <= pre.length || /^\/[A-Za-z]:$/.test(d.slice(pre.length)))) return (d.length <= pre.length ? pre : d) + "/";
   return d || "/";
 };
 export const joinPath = (a: string, b: string) => (a.endsWith("/") ? a + b : `${a}/${b}`);
