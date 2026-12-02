@@ -14,6 +14,18 @@ use std::sync::{Arc, Mutex};
 
 type Watchers = Arc<Mutex<HashMap<u64, notify::RecommendedWatcher>>>;
 
+/// Cancel flags of guests' searches (by token) and LaTeX jobs (by job id).
+static GUEST_RUNS: std::sync::LazyLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = std::sync::LazyLock::new(Default::default);
+static GUEST_JOBS: std::sync::LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Runs `f` with a cancel flag registered under `token`, removed afterwards.
+fn guest_run<T>(token: u64, f: impl FnOnce(&dyn Fn() -> bool) -> T) -> T {
+    let flag = GUEST_RUNS.lock().unwrap().entry(token).or_default().clone();
+    let r = f(&|| flag.load(Ordering::SeqCst));
+    GUEST_RUNS.lock().unwrap().remove(&token);
+    r
+}
+
 /// Cancel flags of running searches.
 static SEARCHES: std::sync::LazyLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = std::sync::LazyLock::new(Default::default);
 
@@ -137,7 +149,8 @@ fn handle(op: Op, tx: &Sender<Message>, watchers: &Watchers) -> Result<Value, St
             procs::kill(proc);
             Ok(json!(null))
         }
-        Op::PtySpawn { pty, cwd, cols, rows, command, env } => to(procs::pty_spawn(pty, cwd.as_deref(), cols, rows, command.as_deref(), &env, tx)?),
+        Op::PtySpawn { pty, cwd, cols, rows, command, env, guest } => to(procs::pty_spawn(pty, cwd.as_deref(), cols, rows, command.as_deref(), &env, guest, tx)?),
+        Op::PtyForeground { pty } => to(procs::pty_foreground(pty)),
         Op::PtyWrite { pty, data } => to(procs::pty_write(pty, &data.0)?),
         Op::PtyResize { pty, cols, rows } => to(procs::pty_resize(pty, cols, rows)?),
         Op::PtyKill { pty } => {
@@ -167,6 +180,37 @@ fn handle(op: Op, tx: &Sender<Message>, watchers: &Watchers) -> Result<Value, St
         }
         Op::SearchFiles { root, opts } => to(omega_core::search::matching_files(&root, &opts)?),
         Op::LatexCompile { path, content } => to(procs::latex(&path, &content)?),
+        Op::GuestPathOk { root, path } => to(omega_core::guest::guest_path_ok(Path::new(&root), Path::new(&path))),
+        Op::GuestReadBounded { root, path, max } => {
+            let ok = omega_core::guest::guest_path_ok(Path::new(&root), Path::new(&path));
+            to(if ok { omega_core::guest::read_bounded_text(Path::new(&path), max) } else { omega_core::guest::BoundedRead::Missing })
+        }
+        Op::GuestTreeHasGit { path } => to(omega_core::guest::tree_has_git(Path::new(&path), omega_core::guest::GIT_SCAN_LIMIT)),
+        Op::GuestHooksCheck { root, paths } => to(omega_core::guest::hooks_check(&procs::plain, &root, &paths)),
+        Op::GuestSearch { token, root, query } => to(guest_run(token, |stopped| omega_core::guest::run_guest_search(&root, &query, stopped))?),
+        Op::GuestMatching { token, root, query } => to(guest_run(token, |stopped| omega_core::guest::run_guest_matching(&root, &query, stopped))?),
+        Op::GuestList { token, root } => to(guest_run(token, |stopped| omega_core::guest::run_guest_list(&root, stopped))?),
+        Op::GuestCancel { token } => {
+            GUEST_RUNS.lock().map_err(|e| e.to_string())?.entry(token).or_default().store(true, Ordering::SeqCst);
+            Ok(json!(null))
+        }
+        Op::GuestReadText { root, rel } => to(omega_core::guest::read_guest_file(&root, &rel)),
+        Op::GuestWriteCheck { root, rel } => to(omega_core::guest::check_guest_write(&root, &rel)?),
+        Op::GuestWriteText { root, rel, expected, content } => to(omega_core::guest::write_guest_file(&root, &rel, &expected, &content)?),
+        Op::GuestImage { root, rel } => to(omega_core::guest_latex::read_image(Path::new(&root), &rel).map_err(str::to_string)?),
+        Op::GuestLatex { job, root, file, content, overlays } => {
+            let tectonic = procs::which("tectonic").ok_or("tectonic_missing")?;
+            let cache = home().map(|h| h.join(".omega-server").join("latex-guest")).ok_or("compile_failed")?;
+            let cancel = GUEST_JOBS.lock().map_err(|e| e.to_string())?.entry(job.clone()).or_default().clone();
+            let req = omega_core::guest_latex::Request { root: root.as_deref().map(Path::new), file: file.as_deref(), content: &content, overlays: &overlays };
+            let r = omega_core::guest_latex::compile_job(&procs::at, &tectonic, &cache, &req, &cancel, &|_| {});
+            GUEST_JOBS.lock().map_err(|e| e.to_string())?.remove(&job);
+            to(r.map_err(str::to_string)?)
+        }
+        Op::GuestLatexCancel { job } => {
+            GUEST_JOBS.lock().map_err(|e| e.to_string())?.entry(job).or_default().store(true, Ordering::SeqCst);
+            Ok(json!(null))
+        }
     }
 }
 
@@ -177,13 +221,13 @@ fn home() -> Option<PathBuf> {
 
 /// Watches `path` recursively and sends debounced `Changed` batches, like Omega's local `watch_dir`.
 fn watch_dir(watch: u64, path: &str, tx: Sender<Message>) -> Result<notify::RecommendedWatcher, String> {
-    use notify::{EventKind, RecursiveMode, Watcher};
+    use notify::EventKind;
     use std::collections::BTreeSet;
     use std::time::Duration;
 
     let (ev_tx, ev_rx) = mpsc::channel::<(PathBuf, bool)>();
     let root = PathBuf::from(path);
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let watcher = fs::watch_tree(Path::new(path), move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         let structural = matches!(ev.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)));
         if !structural && !matches!(ev.kind, EventKind::Modify(_)) {
@@ -194,9 +238,7 @@ fn watch_dir(watch: u64, path: &str, tx: Sender<Message>) -> Result<notify::Reco
                 let _ = ev_tx.send((p, structural));
             }
         }
-    })
-    .map_err(|e| e.to_string())?;
-    watcher.watch(Path::new(path), RecursiveMode::Recursive).map_err(|e| e.to_string())?;
+    })?;
     std::thread::spawn(move || {
         // Ends when the watcher (the sender) is dropped by `Unwatch`.
         while let Ok(first) = ev_rx.recv() {

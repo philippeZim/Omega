@@ -268,7 +268,7 @@
   .text { display: flex; flex-direction: column; min-width: 0; }
   .name { font-size: 13px; font-weight: 600; }
   .sub { font-size: 11.5px; color: var(--label-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: rgba(var(--fg-rgb), 0.2); transition: background 0.2s; }
+  .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: rgba(var(--fg-rgb), 0.2); }
   .dot.on { background: var(--green); }
   .dot.busy { background: var(--orange, #e0a030); }
   .icon { flex: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 10px; color: var(--label-2); }

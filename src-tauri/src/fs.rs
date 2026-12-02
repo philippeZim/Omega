@@ -289,7 +289,7 @@ pub async fn watch_dir(app: tauri::AppHandle, window: tauri::WebviewWindow, path
 }
 
 fn watch_local(app: tauri::AppHandle, owner: String, path: String) -> Result<notify::RecommendedWatcher, String> {
-    use notify::{EventKind, RecursiveMode, Watcher};
+    use notify::EventKind;
     use std::collections::BTreeSet;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -297,7 +297,7 @@ fn watch_local(app: tauri::AppHandle, owner: String, path: String) -> Result<not
     // (path, structural): structural = created/removed/renamed, i.e. the parent listing changed.
     let (tx, rx) = mpsc::channel::<(PathBuf, bool)>();
     let root = PathBuf::from(&path);
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let watcher = watch_tree(Path::new(&path), move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         let structural = matches!(ev.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)));
         if !structural && !matches!(ev.kind, EventKind::Modify(_)) {
@@ -309,9 +309,7 @@ fn watch_local(app: tauri::AppHandle, owner: String, path: String) -> Result<not
             }
             let _ = tx.send((p, structural));
         }
-    })
-    .map_err(err)?;
-    watcher.watch(Path::new(&path), RecursiveMode::Recursive).map_err(err)?;
+    })?;
 
     std::thread::spawn(move || {
         // Blocks until the first change; ends when the watcher (sender) is dropped.

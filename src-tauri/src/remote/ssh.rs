@@ -51,7 +51,8 @@ fn short_hash(data: &[u8]) -> String {
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-fn ssh_program() -> Result<std::path::PathBuf, String> {
+/// The system `ssh` client.
+pub fn program() -> Result<std::path::PathBuf, String> {
     if let Some(p) = crate::env::which("ssh") {
         return Ok(p);
     }
@@ -84,7 +85,7 @@ pub fn ssh_args(c: &SshConn, remote_cmd: &str) -> Vec<String> {
 }
 
 fn ssh(c: &SshConn, session: &Session, remote_cmd: &str) -> Result<Command, String> {
-    let mut cmd = crate::env::command(ssh_program()?);
+    let mut cmd = crate::env::command(program()?);
     cmd.args(ssh_args(c, remote_cmd));
     cmd.envs(session.env());
     Ok(cmd)

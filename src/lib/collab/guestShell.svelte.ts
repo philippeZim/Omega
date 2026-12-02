@@ -4,6 +4,7 @@
  * PTY in the project root; the host sees who has one (GuestShellBar), can watch it read-only and end
  * it. Losing the capability, leaving, being removed and the end of the session kill it at once.
  */
+import { shellConfirm, shellStartConfirm } from "../remote/shellTexts";
 import { listen } from "../windowEvents";
 import { collab, onCollabMessage, peerGoneHooks, send, sessionEndHooks, setStartCapability } from "./collab.svelte";
 import { blockedByCapability, guestGuard, type Capability } from "./guard";
@@ -42,13 +43,13 @@ async function confirmed(title: string, body: string) {
 export async function requestCapability(peer: string, cap: Capability, on: boolean) {
   if (cap !== "terminal" || !on) return setCapability(peer, cap, on);
   const name = collab.participants.find((p) => p.peer === peer)?.name ?? t("ai.collab.guest");
-  if (await confirmed(t("ai.collab.shell.confirmTitle", { name }), t("ai.collab.shell.confirmBody", { name }))) setCapability(peer, "terminal", true, { confirmed: true });
+  if (await confirmed(...shellConfirm(name))) setCapability(peer, "terminal", true, { confirmed: true });
 }
 
 /** Host: the "New guests start with" switch, with the same confirmation for `terminal`. */
 export async function requestStartCapability(cap: Capability, on: boolean) {
   if (cap !== "terminal" || !on) return setStartCapability(cap, on);
-  if (await confirmed(t("ai.collab.shell.startTitle"), t("ai.collab.shell.startBody"))) setStartCapability("terminal", true, { confirmed: true });
+  if (await confirmed(...shellStartConfirm())) setStartCapability("terminal", true, { confirmed: true });
 }
 
 // ------------------------------------------------------------------ host: shells

@@ -1,6 +1,6 @@
 import { t, type Key } from "./i18n/index.svelte";
 
-const SSH_CODES = ["disconnected", "timeout", "lost", "no_client", "no_agent", "unsupported_os", "agent_failed", "agent_mismatch", "upload_failed", "unknown", "bad_host", "bad_user", "bad_identity", "bad_port", "install_on_server"] as const;
+const SSH_CODES = ["disconnected", "timeout", "lost", "no_client", "no_agent", "unsupported_os", "agent_failed", "agent_mismatch", "upload_failed", "unknown", "bad_host", "bad_user", "bad_identity", "bad_port", "install_on_server", "forward_failed", "forward_refused"] as const;
 
 /** An error of an SSH remote project ("ssh:<code>[:<detail>]", #312) as text; ssh's own messages pass through. */
 export function sshErrorText(e: unknown): string {

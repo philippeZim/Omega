@@ -11,7 +11,7 @@
   import { shortcutLabel } from "../../lib/commands.svelte";
   import { externalDrop, listenExternalDrops, pasteInto } from "../../lib/fileImport.svelte";
   import { onMount } from "svelte";
-  import { ssh, isSshPath, sshParts, connById, connLabel, connect, openManager } from "../../lib/remote/ssh.svelte";
+  import { ssh, isSshPath, sshParts, connById, connLabel, connect, openManager, stopReconnect } from "../../lib/remote/ssh.svelte";
 
   // A folder on an SSH server shows its connection state until the server answers (#312).
   const remote = $derived(isSshPath(app.root) ? sshParts(app.root) : null);
@@ -88,7 +88,8 @@
       {:else}
         <p>{t("remote.notConnected", { name: connLabel(connById(offline.id), offline.id) })}</p>
         {#if ssh.error[offline.id]}<p class="err">{ssh.error[offline.id]}</p>{/if}
-        <button class="btn primary" onclick={() => connect(offline.id).catch(() => {})}>{t("remote.connect")}</button>
+        {#if ssh.retry[offline.id]}<p class="hint">{t("remote.reconnecting", { s: String(ssh.retry[offline.id]) })}</p>{/if}
+        <button class="btn primary" onclick={() => { stopReconnect(offline.id); connect(offline.id).catch(() => {}); }}>{t("remote.connect")}</button>
       {/if}
     </div>
   {:else if app.root}
