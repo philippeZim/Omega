@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "ide"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3897,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "omega-agent"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "notify",
@@ -3909,7 +3909,7 @@ dependencies = [
 
 [[package]]
 name = "omega-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "flate2",

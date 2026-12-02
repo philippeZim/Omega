@@ -1,6 +1,6 @@
 [package]
 name = "omega-core"
-version = "0.2.2"
+version = "0.2.3"
 description = "Code shared by Omega and omega-agent: file operations and the remote protocol"
 license = "GPL-3.0-or-later"
 edition = "2024"
