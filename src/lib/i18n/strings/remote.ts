@@ -53,6 +53,8 @@ export const en = {
   "remote.err.bad_user": "Enter a valid user name",
   "remote.err.bad_identity": "Enter a valid key file",
   "remote.err.bad_port": "Enter a valid port",
+  "remote.err.install_on_server": "Omega can't install {detail} on a server. Install it there, for example in a terminal of this project",
+  "remote.serverMissing": "{name} isn't installed on {server}. Install it there to get completion, errors and go-to-definition.",
 };
 
 export const de: Record<keyof typeof en, string> = {
@@ -109,6 +111,8 @@ export const de: Record<keyof typeof en, string> = {
   "remote.err.bad_user": "Gib einen gültigen Benutzernamen ein",
   "remote.err.bad_identity": "Gib eine gültige Schlüsseldatei ein",
   "remote.err.bad_port": "Gib einen gültigen Port ein",
+  "remote.err.install_on_server": "Omega kann {detail} nicht auf einem Server installieren. Installiere es dort, zum Beispiel in einem Terminal dieses Projekts",
+  "remote.serverMissing": "{name} ist auf {server} nicht installiert. Installiere es dort, um Vervollständigung, Fehler und Gehe-zu-Definition zu bekommen.",
 };
 
 export const fr: Record<keyof typeof en, string> = {
@@ -165,4 +169,6 @@ export const fr: Record<keyof typeof en, string> = {
   "remote.err.bad_user": "Saisissez un nom d’utilisateur valide",
   "remote.err.bad_identity": "Saisissez un fichier de clé valide",
   "remote.err.bad_port": "Saisissez un port valide",
+  "remote.err.install_on_server": "Omega ne peut pas installer {detail} sur un serveur. Installez-le là-bas, par exemple dans un terminal de ce projet",
+  "remote.serverMissing": "{name} n’est pas installé sur {server}. Installez-le là-bas pour obtenir la complétion, les erreurs et l’accès à la définition.",
 };

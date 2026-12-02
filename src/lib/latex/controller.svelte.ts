@@ -1,4 +1,6 @@
 /** Live LaTeX compilation: debounced compile of the active buffer, diagnostics, SyncTeX lookup, outline. */
+import { isSshPath, sshParts } from "../remote/ssh.svelte";
+import { fsApi } from "../api";
 import { ensureTools } from "../tools.svelte";
 import { onGlobalChange } from "../windowStorage";
 import { t } from "../i18n/index.svelte";
@@ -117,7 +119,8 @@ export function compileNow() {
 }
 let remotePdf: Uint8Array | null = null;
 /** The PDF of a guest's compile (`latex.pdf` is then only a marker). A copy: pdf.js takes it over. */
-export const remotePdfBytes = () => (latex.pdf === "collab:pdf" && remotePdf ? remotePdf.slice() : null);
+/** The PDF's bytes when it isn't on this computer (a Code Together host's, or an SSH server's, #315). */
+export const remotePdfBytes = () => ((latex.pdf === "collab:pdf" || isSshPath(latex.pdf)) && remotePdf ? remotePdf.slice() : null);
 const isRemoteJob = (path: string | null) => !!path && path.startsWith("collab:");
 
 /** The host's files changed: a guest's document may depend on them. */
@@ -141,8 +144,12 @@ export async function installLatex() {
   if (current) schedule(current.id, current.path, 0);
 }
 
+/** Where `latex.available` was checked: "" for this computer, else the SSH connection (#315). */
+let availableAt: string | null = null;
+
 export async function checkAvailable() {
-  latex.available = await invoke<boolean>("latex_available");
+  availableAt = sshParts(current?.path)?.id ?? "";
+  latex.available = await invoke<boolean>("latex_available", { path: current?.path ?? null });
   return latex.available;
 }
 
@@ -189,7 +196,8 @@ async function run() {
   if (remote && !remoteLatex.compile) return;
   if (remote) latex.available = true; // the host's Tectonic counts
   else {
-    if (latex.available === null) await checkAvailable();
+    // A document on an SSH server compiles with that server's Tectonic: checked per place.
+    if (latex.available === null || availableAt !== (sshParts(current.path)?.id ?? "")) await checkAvailable();
     if (!latex.available) return;
     // The one gate for keystrokes, file changes and tab switches. Nothing awaits from here to the
     // text being read, so an edit can't slip in between.
@@ -203,7 +211,11 @@ async function run() {
     let bytes: Uint8Array | null = null;
     let r: CompileResult;
     if (remote) ({ result: r, bytes } = await remoteLatex.compile!(job.path!));
-    else r = await invoke<CompileResult>("latex_compile", { path: job.path, content: ed.getText(job.id) });
+    else {
+      r = await invoke<CompileResult>("latex_compile", { path: job.path, content: ed.getText(job.id) });
+      // The PDF of a document on an SSH server stays there; the viewer gets its bytes.
+      if (r.pdf && isSshPath(r.pdf)) bytes = await fsApi.readFileView(r.pdf);
+    }
     if (current?.id !== job.id) return;
     // TeX reads included files while it runs, so a guest's change from meanwhile may be in here.
     if (!remote && pausedBy(job.id, job.path, ed.getText(job.id)) !== null) latex.guestInRun = true;

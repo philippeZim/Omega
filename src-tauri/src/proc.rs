@@ -52,11 +52,20 @@ pub async fn cmd_works(window: tauri::WebviewWindow, cmd: String) -> bool {
     which(&cmd).is_some_and(|exe| crate::env::command(exe).arg("--version").output().is_ok_and(|o| o.status.success()))
 }
 
-#[tauri::command]
-pub fn tools_dir() -> Result<String, String> {
+pub fn local_tools_dir() -> Result<String, String> {
     let d = crate::env::tools_dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(crate::env::norm(d))
+}
+
+/// Omega's tools folder: on the server of the window's SSH project (`~/.omega-server/tools`, #315),
+/// else on this computer.
+#[tauri::command]
+pub async fn tools_dir(window: tauri::WebviewWindow) -> Result<String, String> {
+    if let Some(r) = remote_project(&window) {
+        return crate::remote::procs::tools_dir(&r).await;
+    }
+    local_tools_dir()
 }
 
 fn command(cmd: &str, args: &[String], cwd: Option<String>, env: Option<HashMap<String, String>>) -> Result<Command, String> {
@@ -412,6 +421,21 @@ const SHARED_INSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `done` is written after a successful install, so a half-finished one is never taken for done.
 #[tauri::command]
 pub async fn run_shared_install(cmd: String, args: Vec<String>, cwd: Option<String>, done: String) -> Result<Captured, String> {
+    // Into the tools folder of an SSH server (#315): the marker lives there too.
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        if let Some(d) = crate::remote::of(&done) {
+            if d.call::<bool>(omega_core::proto::Op::Exists { path: d.path.clone() }).await.unwrap_or(false) {
+                return Ok(Captured { code: 0, stdout: String::new(), stderr: String::new() });
+            }
+        }
+        let out = crate::remote::procs::run(r, cmd, args, None).await?;
+        if out.code == 0 {
+            if let Some(d) = crate::remote::of(&done) {
+                d.call::<()>(omega_core::proto::Op::WriteFile { path: d.path.clone(), data: omega_core::proto::Bytes(Vec::new()) }).await?;
+            }
+        }
+        return Ok(Captured::from(out));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         run_once(&SHARED_INSTALL, Path::new(&done), SHARED_INSTALL_WAIT, || output_limited(&mut command(&cmd, &args, cwd, None)?, SHARED_INSTALL_LIMIT))
     })
@@ -518,8 +542,33 @@ pub async fn run_killable(app: AppHandle, window: tauri::WebviewWindow, id: Stri
 
 /// Installs a language server into the app's tools dir. Returns the executable path.
 #[tauri::command]
-pub async fn install_server(app: AppHandle, kind: String) -> Result<String, String> {
-    let dir = PathBuf::from(tools_dir()?);
+pub async fn install_server(app: AppHandle, window: tauri::WebviewWindow, kind: String) -> Result<String, String> {
+    // A project on an SSH server gets the server there: npm or rustup on that server (#315).
+    if let Some(r) = remote_project(&window) {
+        let tools = crate::remote::procs::tools_dir(&r).await?;
+        return match kind.as_str() {
+            "python" | "typescript" => {
+                let target = format!("{tools}/{kind}");
+                let mut args = vec!["install".to_string(), "--prefix".into(), target.clone(), "--no-fund".into(), "--no-audit".into()];
+                args.extend(npm_packages(&kind).iter().map(|p| p.to_string()));
+                let out = crate::remote::procs::run(r, "npm".into(), args, None).await?;
+                if out.code != 0 {
+                    return Err(out.stderr.chars().take(800).collect());
+                }
+                let bin = if kind == "python" { "basedpyright-langserver" } else { "typescript-language-server" };
+                Ok(format!("{target}/node_modules/.bin/{bin}"))
+            }
+            "rust" => {
+                let out = crate::remote::procs::run(r, "rustup".into(), vec!["component".into(), "add".into(), "rust-analyzer".into()], None).await?;
+                if out.code != 0 {
+                    return Err(out.stderr.chars().take(800).collect());
+                }
+                Ok("rust-analyzer".into())
+            }
+            _ => Err(format!("ssh:install_on_server:{kind}")),
+        };
+    }
+    let dir = PathBuf::from(local_tools_dir()?);
     tauri::async_runtime::spawn_blocking(move || {
         let run = |cmd: &mut Command| -> Result<(), String> {
             let out = cmd.output().map_err(|e| e.to_string())?;
@@ -566,8 +615,23 @@ fn npm_packages(kind: &str) -> &'static [&'static str] {
 
 /// Installs a debug adapter into the tools dir and returns its main path.
 #[tauri::command]
-pub async fn install_debugger(app: AppHandle, kind: String) -> Result<String, String> {
-    let dir = PathBuf::from(tools_dir()?);
+pub async fn install_debugger(app: AppHandle, window: tauri::WebviewWindow, kind: String) -> Result<String, String> {
+    // On an SSH server only what its own Python can install (#315); the others are installed there by hand.
+    if let Some(r) = remote_project(&window) {
+        if kind != "debugpy" {
+            return Err(format!("ssh:install_on_server:{kind}"));
+        }
+        let target = format!("{}/debugpy", crate::remote::procs::tools_dir(&r).await?);
+        let uv = crate::remote::procs::which(&r, "uv").await?.is_some();
+        let out = if uv {
+            crate::remote::procs::run(r.clone(), "uv".into(), ["pip", "install", "--quiet", "--upgrade", "--target", &target, "debugpy"].map(String::from).to_vec(), None).await?
+        } else {
+            let py = if crate::remote::procs::which(&r, "python3").await?.is_some() { "python3" } else { "python" };
+            crate::remote::procs::run(r.clone(), py.into(), ["-m", "pip", "install", "--quiet", "--upgrade", "--target", &target, "debugpy"].map(String::from).to_vec(), None).await?
+        };
+        return if out.code == 0 { Ok(target) } else { Err("proc:debugpy_failed".into()) };
+    }
+    let dir = PathBuf::from(local_tools_dir()?);
     tauri::async_runtime::spawn_blocking(move || match kind.as_str() {
         "codelldb" => {
             let plat = match (std::env::consts::OS, std::env::consts::ARCH) {

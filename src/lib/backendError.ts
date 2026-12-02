@@ -1,3 +1,4 @@
+import { sshErrorText } from "./fsError";
 import { t, type Key } from "./i18n/index.svelte";
 
 /** Known codes per backend area (installs.rs, tools.rs, proc.rs); keys "tools.err.<area>.<code>". */
@@ -15,6 +16,8 @@ const CODES: Record<string, readonly string[]> = {
  */
 export function backendErrorText(e: unknown): string {
   const s = e instanceof Error ? e.message : String(e);
+  // Errors of an SSH server's connection or tools (#312).
+  if (/^ssh:[a-z_]+/.test(s)) return sshErrorText(s);
   return s.replace(/\b(installs|tools|proc):([a-z_]+)(?::([^\n]*))?/, (all, area: string, code: string, detail?: string) =>
     CODES[area]?.includes(code) ? t(`tools.err.${area}.${code}` as Key, { detail: detail ?? "" }) : all,
   );

@@ -49,6 +49,8 @@ pub enum Op {
     // ---- Processes (#314). `proc` and `pty` ids are picked by Omega, unique per connection.
     /// The full path of a program on the server's PATH (the login shell's), or null.
     Which { cmd: String },
+    /// Reads the login shell's environment again (after installing a tool).
+    RefreshEnv,
     /// Runs a program to its end. With `proc` set, `Kill` can stop it early.
     Run { proc: Option<u64>, cmd: String, args: Vec<String>, cwd: Option<String>, env: Vec<(String, String)>, stdin: Option<Bytes>, timeout_ms: Option<u64> },
     /// Starts a program and keeps it running. `framed`: stdout carries `Content-Length` messages
@@ -74,6 +76,8 @@ pub enum Op {
     Search { search: u64, root: String, opts: crate::search::SearchOptions },
     SearchCancel { search: u64 },
     SearchFiles { root: String, opts: crate::search::SearchOptions },
+    /// Compiles a LaTeX document with the server's Tectonic (`content`: the editor's text of `path`).
+    LatexCompile { path: String, content: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
