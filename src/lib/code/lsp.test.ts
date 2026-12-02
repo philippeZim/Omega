@@ -28,6 +28,27 @@ describe("fileUri / uriPath", () => {
     // Normalised back to our own spelling.
     expect(L.fileUri(L.uriPath("file:///C:/x/a.c"))).toBe("file:///c%3A/x/a.c");
   });
+
+  // #315: files on an SSH server.
+  test.each([
+    ["ssh://box1/home/me/a b.py", "omega-ssh://box1/home/me/a%20b.py"],
+    ["ssh://w/C:/Users/me/x.c", "omega-ssh://w/c%3A/Users/me/x.c"],
+  ])("remote %s ⇄ %s", (path, uri) => {
+    expect(L.fileUri(path)).toBe(uri);
+    expect(L.uriPath(uri)).toBe(path);
+  });
+
+  test("a remote server's messages are translated both ways", () => {
+    const u = L.sshUris("box1");
+    const out = u.out(JSON.stringify({ rootUri: L.fileUri("ssh://box1/srv/app"), rootPath: "ssh://box1/srv/app", other: "ssh://box2/x" }));
+    expect(JSON.parse(out)).toEqual({ rootUri: "file:///srv/app", rootPath: "/srv/app", other: "ssh://box2/x" });
+    const back = JSON.parse(u.in('{"uri":"file:///srv/app/a%20b.py","esc":"file:\\/\\/\\/srv/x"}'));
+    expect(L.uriPath(back.uri)).toBe("ssh://box1/srv/app/a b.py");
+    expect(back.esc).toBe("omega-ssh://box1/srv/x");
+    // A Windows server's URIs.
+    expect(L.uriPath(JSON.parse(L.sshUris("w").in('"file:///C:/Users/a.c"')))).toBe("ssh://w/C:/Users/a.c");
+    expect(JSON.parse(L.sshUris("w").out(JSON.stringify(L.fileUri("ssh://w/C:/Users/a.c"))))).toBe("file:///c%3A/Users/a.c");
+  });
 });
 
 // #113: the toast used the last stderr line, often unrelated debug output.

@@ -203,3 +203,16 @@ describe("DapSession", () => {
     expect(s.alive).toBe(false);
   });
 });
+
+// #315: an adapter on an SSH server speaks of the server's paths.
+describe("paths of an adapter on an SSH server", () => {
+  test("incoming paths and working folders become remote paths", async () => {
+    const { mapIncoming, fromServer } = await import("./dap");
+    const msg = mapIncoming("b1", { body: { stackFrames: [{ source: { path: "/srv/app/a.py", name: "a.py" }, line: 3 }], cwd: "/srv/app", other: "/not/a/path/key" } });
+    expect(msg.body.stackFrames[0].source.path).toBe("ssh://b1/srv/app/a.py");
+    expect(msg.body.cwd).toBe("ssh://b1/srv/app");
+    expect(msg.body.other).toBe("/not/a/path/key");
+    expect(fromServer("w", "C:\\Users\\me\\a.py")).toBe("ssh://w/C:/Users/me/a.py");
+    expect(fromServer("b1", "relative/x")).toBe("relative/x");
+  });
+});
