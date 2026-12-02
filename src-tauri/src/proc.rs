@@ -8,6 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
+use omega_core::proto::read_lsp_message as read_message;
+
 #[derive(Default)]
 pub struct ProcState {
     /// JSON-RPC endpoints (stdio pipes or TCP connections) by window-scoped id.
@@ -28,14 +30,25 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
     crate::env::which(cmd)
 }
 
+/// The window's project, if it is a folder on an SSH server: its tools are looked up there (#314).
+pub fn remote_project(window: &tauri::WebviewWindow) -> Option<crate::remote::Remote> {
+    crate::fs::root_of(window.label()).and_then(|r| r.to_str().and_then(crate::remote::of))
+}
+
 #[tauri::command]
-pub fn which_cmd(cmd: String) -> Option<String> {
+pub async fn which_cmd(window: tauri::WebviewWindow, cmd: String) -> Option<String> {
+    if let Some(r) = remote_project(&window) {
+        return crate::remote::procs::which(&r, &cmd).await.ok().flatten();
+    }
     which(&cmd).map(crate::env::norm)
 }
 
 /// True if `cmd --version` runs successfully (catches rustup proxies without the component).
 #[tauri::command]
-pub fn cmd_works(cmd: String) -> bool {
+pub async fn cmd_works(window: tauri::WebviewWindow, cmd: String) -> bool {
+    if let Some(r) = remote_project(&window) {
+        return crate::remote::procs::run(r, cmd, vec!["--version".into()], None).await.is_ok_and(|o| o.code == 0);
+    }
     which(&cmd).is_some_and(|exe| crate::env::command(exe).arg("--version").output().is_ok_and(|o| o.status.success()))
 }
 
@@ -60,7 +73,8 @@ fn command(cmd: &str, args: &[String], cwd: Option<String>, env: Option<HashMap<
 /// Reads one `Content-Length` framed message body. `None` on end of stream / read error
 /// (including EOF in the middle of a body). Headers other than `Content-Length` are ignored,
 /// blank lines before the header block are skipped.
-fn read_message<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
+#[cfg(any())]
+fn read_message_old<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
     let mut len = None;
     loop {
         let mut line = String::new();
@@ -108,7 +122,7 @@ fn pump_lines(app: AppHandle, owner: String, id: String, stream: impl Read + Sen
 
 /// Starts a JSON-RPC server that talks over stdin/stdout (language servers, debugpy, gdb).
 #[tauri::command]
-pub fn proc_spawn(
+pub async fn proc_spawn(
     app: AppHandle,
     window: tauri::WebviewWindow,
     id: String,
@@ -117,6 +131,10 @@ pub fn proc_spawn(
     cwd: Option<String>,
     env: Option<HashMap<String, String>>,
 ) -> Result<(), String> {
+    // A server or adapter for a project on an SSH server runs there (#314).
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::spawn(app, window.label().to_string(), id, r, cmd, args, env, false).await.map(|_| ());
+    }
     let mut child = command(&cmd, &args, cwd, env)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -147,6 +165,9 @@ pub async fn proc_spawn_tcp(
     cwd: Option<String>,
     env: Option<HashMap<String, String>>,
 ) -> Result<u16, String> {
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::spawn(app, window.label().to_string(), id, r, cmd, args, env, true).await;
+    }
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let args: Vec<String> = args.into_iter().map(|a| a.replace("{port}", &port.to_string())).collect();
     let mut child = command(&cmd, &args, cwd, env)?
@@ -167,6 +188,9 @@ pub async fn proc_spawn_tcp(
 /// Opens a JSON-RPC connection to a TCP port (debug adapters, java-debug, js-debug child sessions).
 #[tauri::command]
 pub async fn proc_connect(app: AppHandle, window: tauri::WebviewWindow, id: String, port: u16) -> Result<(), String> {
+    if let Some(r) = crate::remote::procs::connect(app.clone(), window.label().to_string(), id.clone(), port).await {
+        return r;
+    }
     let stream = tauri::async_runtime::spawn_blocking(move || {
         let mut last = String::new();
         for _ in 0..100 {
@@ -190,6 +214,9 @@ pub async fn proc_connect(app: AppHandle, window: tauri::WebviewWindow, id: Stri
 
 #[tauri::command]
 pub fn proc_send(app: AppHandle, window: tauri::WebviewWindow, id: String, msg: String) -> Result<(), String> {
+    if let Some(r) = crate::remote::procs::send(window.label(), &id, msg.clone()) {
+        return r;
+    }
     let state = app.state::<ProcState>();
     let mut conns = state.conns.lock().unwrap();
     let (_, w) = conns.get_mut(&crate::windows::key(window.label(), &id)).ok_or("proc:not_connected")?;
@@ -199,6 +226,9 @@ pub fn proc_send(app: AppHandle, window: tauri::WebviewWindow, id: String, msg: 
 
 #[tauri::command]
 pub fn proc_kill(app: AppHandle, window: tauri::WebviewWindow, id: String) {
+    if crate::remote::procs::kill(window.label(), &id) {
+        return;
+    }
     let state = app.state::<ProcState>();
     let key = crate::windows::key(window.label(), &id);
     if let Some(w) = state.conns.lock().unwrap().remove(&key) {
@@ -331,9 +361,18 @@ pub struct Captured {
     stderr: String,
 }
 
+impl From<omega_core::proto::Captured> for Captured {
+    fn from(c: omega_core::proto::Captured) -> Self {
+        Captured { code: c.code, stdout: c.stdout, stderr: c.stderr }
+    }
+}
+
 /// Runs a command to completion and returns its output (builds before debugging).
 #[tauri::command]
 pub async fn run_capture(cmd: String, args: Vec<String>, cwd: Option<String>) -> Result<Captured, String> {
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::run(r, cmd, args, None).await.map(Captured::from);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let out = command(&cmd, &args, cwd, None)?.output().map_err(|e| e.to_string())?;
         Ok(Captured {
@@ -465,6 +504,9 @@ fn run_registered(children: &Mutex<HashMap<String, Child>>, trees: &Mutex<HashSe
 /// on Unix, the actions it started (not one that detached itself with `setsid`).
 #[tauri::command]
 pub async fn run_killable(app: AppHandle, window: tauri::WebviewWindow, id: String, cmd: String, args: Vec<String>, cwd: Option<String>) -> Result<Captured, String> {
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::run(r, cmd, args, Some((app, window.label().to_string(), id))).await.map(Captured::from);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut c = command(&cmd, &args, cwd, None)?;
         let state = app.state::<ProcState>();

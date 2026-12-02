@@ -2,14 +2,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { StreamParser } from "@codemirror/language";
 import { dirname, fsApi, joinPath } from "../api";
-import { IS_WIN, q } from "../platform";
+import { runWin, q } from "../platform";
 
 /**
  * Before a `go` command in a shell: a project's go.mod must not fetch and run another toolchain.
  * A value the login shell exports is the user's choice and stays; cmd.exe has no profile, so on
  * Windows `go_info` already knows it.
  */
-export const goLocal = (windows = IS_WIN) => (windows ? 'set "GOTOOLCHAIN=local"&& ' : 'GOTOOLCHAIN="${GOTOOLCHAIN:-local}" ');
+export const goLocal = (windows = runWin()) => (windows ? 'set "GOTOOLCHAIN=local"&& ' : 'GOTOOLCHAIN="${GOTOOLCHAIN:-local}" ');
 
 export interface GoInfo {
   managed: boolean;

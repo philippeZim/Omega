@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...
 vi.mock("../windowEvents", () => ({ listen: async () => () => {} }));
 vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn() } }));
 
-const { ssh, isSshPath, sshParts, sshPath, displayPath, connect, ensureConnected } = await import("./ssh.svelte");
+const { ssh, isSshPath, sshParts, sshPath, displayPath, connect, ensureConnected, serverPaths } = await import("./ssh.svelte");
 const { sshErrorText, fsErrorText } = await import("../fsError");
 
 beforeEach(() => {
@@ -69,4 +69,10 @@ test("a failed connect keeps the reason for the UI", async () => {
   expect(await ensureConnected("ssh://box1/x")).toBe(false);
   // Local paths need no connection.
   expect(await ensureConnected("/home/me")).toBe(true);
+});
+
+test("command lines show server paths", () => {
+  expect(serverPaths("python3 ssh://box1/srv/app/a.py")).toBe("python3 /srv/app/a.py");
+  expect(serverPaths("'ssh://box1/a b/x' ssh://w/C:/x.py")).toBe("'/a b/x' C:/x.py");
+  expect(serverPaths("echo hi")).toBe("echo hi");
 });
