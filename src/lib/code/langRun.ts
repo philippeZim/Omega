@@ -9,7 +9,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { dirname, fsApi } from "../api";
-import { exe, OS, q, cd } from "../platform";
+import { exe, runTarget, q, cd } from "../platform";
 import type { ToolId } from "../tools.svelte";
 import type { LangId, LangInfo } from "./languages";
 import { goPrefix } from "./go";
@@ -68,11 +68,11 @@ export async function overrideRun(lang: LangId, file: string, tsx: string): Prom
     case "python": return { cmd: `uv run --no-project --script ${f}`, needs: ["uv"] };
     case "c": {
       const out = await compiled();
-      return { cmd: out, needs: ["cc"], pre: `${OS === "linux" ? "gcc" : "clang"} -x c -g -Wall ${f} -o ${out}${OS === "linux" ? " -lm" : ""}` };
+      return { cmd: out, needs: ["cc"], pre: `${runTarget.os === "linux" ? "gcc" : "clang"} -x c -g -Wall ${f} -o ${out}${runTarget.os === "linux" ? " -lm" : ""}` };
     }
     case "cpp": {
       const out = await compiled();
-      return { cmd: out, needs: ["cc"], pre: `${OS === "linux" ? "g++" : "clang++"} -x c++ -g -Wall -std=c++20 ${f} -o ${out}` };
+      return { cmd: out, needs: ["cc"], pre: `${runTarget.os === "linux" ? "g++" : "clang++"} -x c++ -g -Wall -std=c++20 ${f} -o ${out}` };
     }
     case "rust": {
       const out = await compiled();

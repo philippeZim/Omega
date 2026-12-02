@@ -1,7 +1,7 @@
 /** Project detection and the recommended tool per language: cargo, uv, pnpm, CMake, Gradle, scala-cli, sbt, dune, Mojo, Go. */
 import { invoke } from "@tauri-apps/api/core";
 import { fsApi, basename, dirname, joinPath, isRoot } from "../api";
-import { q, cd, exe, IS_WIN, OS, runRel, rmrf, tmpPath } from "../platform";
+import { q, cd, exe, runWin, runTarget, runIsRemote, runRel, rmrf, tmpPath } from "../platform";
 import type { ToolId } from "../tools.svelte";
 import { langFor, type LangId } from "./languages";
 import { effectiveLang, isForeignLang, overrideFor } from "./langOverride.svelte";
@@ -187,7 +187,7 @@ export async function pythonEntry(file: string | null, root: string): Promise<{ 
  * What follows `uv run`: names from the project must not read as options, and on Windows a file
  * with `%` can't be run at all, because cmd.exe would expand it even inside quotes.
  */
-export function uvRunTarget(entry: Awaited<ReturnType<typeof pythonEntry>>, relFile: string, windows = IS_WIN): string | null {
+export function uvRunTarget(entry: Awaited<ReturnType<typeof pythonEntry>>, relFile: string, windows = runWin()): string | null {
   if (entry.kind === "script") return `${entry.name.startsWith("-") ? "-- " : ""}${q(entry.name)}`;
   if (entry.kind !== "file" || (windows && relFile.includes("%"))) return null;
   return q(relFile.startsWith("-") ? `./${relFile}` : relFile);
@@ -388,8 +388,8 @@ export async function detectProject(file: string | null, workspace: string | nul
   }
 
   if (p?.kind === "gradle") {
-    const wrapper = await fsApi.exists(joinPath(p.root, IS_WIN ? "gradlew.bat" : "gradlew"));
-    const g = wrapper ? (IS_WIN ? "gradlew.bat" : "./gradlew") : "gradle";
+    const wrapper = await fsApi.exists(joinPath(p.root, runWin() ? "gradlew.bat" : "gradlew"));
+    const g = wrapper ? (runWin() ? "gradlew.bat" : "./gradlew") : "gradle";
     return {
       ...p,
       label: "Gradle",
@@ -544,17 +544,18 @@ export function scalaCliRun(script: string | null): string {
 }
 
 /** Compiler commands per OS: GCC on Linux, Apple clang on macOS, LLVM-MinGW clang on Windows. */
-const C_COMPILER = OS === "linux" ? "gcc" : "clang";
-const CXX_COMPILER = OS === "linux" ? "g++" : "clang++";
+const C_COMPILER = () => (runTarget.os === "linux" ? "gcc" : "clang");
+const CXX_COMPILER = () => (runTarget.os === "linux" ? "g++" : "clang++");
 
 /** [run command, tools, compile step (run first in the Build terminal)] for a lone file. */
 async function singleFileRun(lang: LangId | undefined, file: string): Promise<[string, ToolId[], string?] | null> {
   const f = q(file);
   const out = q(await tmpPath(exe(`omega-${basename(file).replace(/\.\w+$/, "")}`)));
   switch (lang) {
-    case "python": return [`uv run ${f}`, ["uv"]];
-    case "c": return [out, ["cc"], `${C_COMPILER} -g -Wall ${f} -o ${out}${OS === "linux" ? " -lm" : ""}`];
-    case "cpp": return [out, ["cc"], `${CXX_COMPILER} -g -Wall -std=c++20 ${f} -o ${out}`];
+    // A server without uv still runs a lone script with its own Python (#314).
+    case "python": return runIsRemote() && !(await which("uv")) && (await which("python3")) ? [`python3 ${f}`, []] : [`uv run ${f}`, ["uv"]];
+    case "c": return [out, ["cc"], `${C_COMPILER()} -g -Wall ${f} -o ${out}${runTarget.os === "linux" ? " -lm" : ""}`];
+    case "cpp": return [out, ["cc"], `${CXX_COMPILER()} -g -Wall -std=c++20 ${f} -o ${out}`];
     case "java": return [`java ${f}`, ["jdk"]];
     case "javascript": return [`node ${f}`, ["node"]];
     case "typescript": return [`${TSX_DLX} ${f}`, ["node", "pnpm"]];
@@ -575,10 +576,10 @@ async function singleFileRun(lang: LangId | undefined, file: string): Promise<[s
  * by itself, so no symlink is needed.
  */
 export async function cmakeConfigure(dir: string, type: "Debug" | "Release"): Promise<{ cmd: string; needs: ToolId[] }> {
-  const ninja = IS_WIN || !!(await which("ninja"));
+  const ninja = runWin() || !!(await which("ninja"));
   let cmd = `cmake -S . -B ${dir} -DCMAKE_BUILD_TYPE=${type} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`;
   if (ninja) cmd += " -G Ninja";
-  if (IS_WIN && !(await which("cl"))) cmd += " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++";
+  if (runWin() && !(await which("cl"))) cmd += " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++";
   return { cmd, needs: ninja ? ["cmake", "ninja", "cc"] : ["cmake", "cc"] };
 }
 

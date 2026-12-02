@@ -23,6 +23,8 @@ pub struct Conn {
     next: AtomicU64,
     /// Watch id → (app, window) that gets the `fs-changed` batches.
     watches: Mutex<HashMap<u64, (AppHandle, String)>>,
+    /// Process, terminal and search ids → where their output goes.
+    sinks: Mutex<HashMap<u64, Sink>>,
     child: Mutex<Child>,
     reader: Mutex<Option<Box<dyn Read + Send>>>,
     /// The end of ssh's stderr, for the message when the connection drops.
@@ -66,6 +68,7 @@ impl Conn {
             pending: Default::default(),
             next: AtomicU64::new(1),
             watches: Default::default(),
+            sinks: Default::default(),
             child: Mutex::new(child),
             reader: Mutex::new(Some(reader)),
             stderr,
@@ -95,8 +98,19 @@ impl Conn {
         }
     }
 
+    /// A new id for a process, terminal or search, with the window its output goes to.
+    pub fn register(&self, sink: Sink) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.sinks.lock().unwrap().insert(id, sink);
+        id
+    }
+
+    pub fn unregister(&self, id: u64) {
+        self.sinks.lock().unwrap().remove(&id);
+    }
+
     /// Sends `op` without waiting for its reply.
-    fn notify(&self, op: Op) {
+    pub fn notify(&self, op: Op) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let _ = self.to_agent.send(Request { id, op });
     }
@@ -123,6 +137,103 @@ impl Conn {
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+    }
+}
+
+/// Where output of something running on the server goes: a window and the id it knows it by.
+#[derive(Clone)]
+pub struct Sink {
+    pub app: AppHandle,
+    pub owner: String,
+    pub id: String,
+    pub kind: SinkKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SinkKind {
+    Proc,
+    Pty,
+    /// The frontend's search id is `Sink::id`.
+    Search,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct ProcText {
+    id: String,
+    msg: String,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct PtyData {
+    id: String,
+    data: String,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct PtyExit {
+    id: String,
+    code: Option<i32>,
+}
+
+impl Conn {
+    fn sink(&self, id: u64) -> Option<Sink> {
+        self.sinks.lock().ok()?.get(&id).cloned()
+    }
+
+    fn deliver(&self, msg: Message) {
+        use base64::Engine;
+        match msg {
+            Message::ProcMsg { proc, msg } => {
+                if let Some(s) = self.sink(proc) {
+                    crate::windows::emit(&s.app, &s.owner, "proc-msg", ProcText { id: s.id, msg });
+                }
+            }
+            Message::ProcLine { proc, line, .. } => {
+                if let Some(s) = self.sink(proc) {
+                    crate::windows::emit(&s.app, &s.owner, "proc-stderr", ProcText { id: s.id, msg: line });
+                }
+            }
+            Message::ProcExit { proc, .. } => {
+                let s = self.sinks.lock().ok().and_then(|mut m| m.remove(&proc));
+                if let Some(s) = s {
+                    crate::windows::emit(&s.app, &s.owner, "proc-exit", s.id.clone());
+                    super::procs::forget(&s);
+                }
+            }
+            Message::PtyData { pty, data } => {
+                if let Some(s) = self.sink(pty) {
+                    crate::windows::emit(&s.app, &s.owner, "pty-data", PtyData { id: s.id, data: base64::engine::general_purpose::STANDARD.encode(&data.0) });
+                }
+            }
+            Message::PtyExit { pty, code } => {
+                let s = self.sinks.lock().ok().and_then(|mut m| m.remove(&pty));
+                if let Some(s) = s {
+                    super::procs::forget(&s);
+                    crate::windows::emit(&s.app, &s.owner, "pty-exit", PtyExit { id: s.id, code });
+                }
+            }
+            Message::SearchHits { search, hits } => {
+                if let Some(s) = self.sink(search) {
+                    let hits = hits.into_iter().map(|h| omega_core::search::Hit { file: local_path(&self.id, &h.file), ..h }).collect();
+                    let id = s.id.parse().unwrap_or(0);
+                    crate::windows::emit(&s.app, &s.owner, "search-hits", crate::search::Batch { id, hits });
+                }
+            }
+            Message::Reply { .. } | Message::Changed { .. } => {}
+        }
+    }
+
+    /// The connection is gone: everything that ran on the server ends for its window.
+    fn end_sinks(&self) {
+        let all: Vec<(u64, Sink)> = self.sinks.lock().map(|mut m| m.drain().collect()).unwrap_or_default();
+        for (_, s) in all {
+            super::procs::forget(&s);
+            match s.kind {
+                SinkKind::Proc => crate::windows::emit(&s.app, &s.owner, "proc-exit", s.id.clone()),
+                SinkKind::Pty => crate::windows::emit(&s.app, &s.owner, "pty-exit", PtyExit { id: s.id.clone(), code: None }),
+                SinkKind::Search => {}
+            }
         }
     }
 }
@@ -179,6 +290,7 @@ pub fn insert(c: Arc<Conn>, app: AppHandle) {
                         crate::windows::emit(&app, &owner, "fs-changed", crate::fs::FsChanged { dirs: map(dirs), files: map(files) });
                     }
                 }
+                other => c.deliver(other),
             }
         }
         // The ssh process ended (network gone, server rebooted, or we disconnected).
@@ -189,6 +301,7 @@ pub fn insert(c: Arc<Conn>, app: AppHandle) {
             }
         }
         c.fail_pending();
+        c.end_sinks();
         c.kill();
         let error = if c.closing.load(Ordering::Relaxed) {
             None

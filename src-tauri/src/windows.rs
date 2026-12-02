@@ -155,6 +155,7 @@ pub fn page_loading(app: &AppHandle, label: &str) {
     std::thread::spawn(move || {
         crate::pty::kill_window(&app, &label);
         crate::proc::kill_window(&app, &label);
+        crate::remote::procs::kill_window(&label);
         crate::search::cancel_window(&label);
         if let Some(dir) = private {
             let _ = std::fs::remove_dir_all(dir);
