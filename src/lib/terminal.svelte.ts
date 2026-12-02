@@ -6,6 +6,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { openUrl } from "./native";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import "@xterm/xterm/css/xterm.css";
 import { t, i18n } from "./i18n/index.svelte";
 import { hasUnquotable, q, IS_MAC } from "./platform";
@@ -237,6 +238,21 @@ export function setTerminalFontSize(px: number) {
   }
 }
 
+/**
+ * Copy & paste keys of the terminal (#311, #319). Linux: Ctrl+Shift+C / V like other terminals, and
+ * Ctrl+C / V as well, because Omarchy's Super+C / V reach a non-terminal window as Ctrl+C / V. Ctrl+C
+ * only copies a selection, without one it stays SIGINT. macOS: Cmd+C copies; Cmd+V is not handled,
+ * the native paste event reaches xterm by itself (reading the clipboard as well pasted twice).
+ */
+export function clipboardKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">, hasSelection: boolean, mac: boolean): "copy" | "paste" | null {
+  const key = e.key.toLowerCase();
+  if (e.altKey || (key !== "c" && key !== "v")) return null;
+  if (mac) return e.metaKey && !e.ctrlKey && key === "c" && hasSelection ? "copy" : null;
+  if (!e.ctrlKey) return null;
+  if (key === "v") return "paste";
+  return e.shiftKey || hasSelection ? "copy" : null;
+}
+
 /** Shells left over from a previous page load are ended before the first new one starts. */
 const leftoversKilled = invoke("pty_kill_all").catch(() => {});
 
@@ -256,22 +272,24 @@ export function newTerminal(cwd: string | null, kind: TermKind = "shell", title?
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.loadAddon(new WebLinksAddon((_e, uri) => void openTermLink(id, uri)));
-  // Ctrl+Shift+C / V copy & paste like other Linux terminals; Ctrl+C stays SIGINT.
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
-    // macOS: Cmd+C / Cmd+V like Terminal.app.
-    if (IS_MAC && e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c" && term.hasSelection()) {
-      navigator.clipboard.writeText(term.getSelection());
+    const action = clipboardKey(e, term.hasSelection(), IS_MAC);
+    if (action === "copy") {
+      const text = term.getSelection();
+      if (!text) return false;
+      writeText(text).catch(() => navigator.clipboard.writeText(text).catch(() => {}));
+      // Ctrl+C copied; the next Ctrl+C without a selection is SIGINT again.
+      if (e.ctrlKey && !e.shiftKey) term.clearSelection();
       return false;
     }
-    // Cmd+V is not handled here: the native paste event reaches xterm by itself. Reading the clipboard
-    // via the API as well made WebKit show a "Paste" bubble and inserted the text twice.
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
-      navigator.clipboard.writeText(term.getSelection());
-      return false;
-    }
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "v") {
-      navigator.clipboard.readText().then((t) => typeInto(id, t));
+    if (action === "paste") {
+      // The browser would paste natively as well (twice, or not at all in WebKitGTK).
+      e.preventDefault();
+      readText()
+        .catch(() => navigator.clipboard.readText())
+        .then((t) => { if (t) term.paste(t); })
+        .catch(() => {});
       return false;
     }
     // App shortcuts that are allowed in the terminal (mode switch, terminal toggle, debugger keys …).
