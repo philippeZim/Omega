@@ -6,6 +6,8 @@
 //!
 //! The backend is a dumb pipe: each peer gets one bidirectional stream carrying length-prefixed
 //! JSON messages. All session logic (join requests, document sync, cursors) lives in the frontend.
+pub(crate) use omega_core::guest::{guest_path_ok, BoundedRead, HooksCheck};
+use omega_core::guest::{hooks_check as core_hooks_check, read_bounded_text as read_bounded, tree_has_git, GIT_SCAN_LIMIT};
 use base64::Engine;
 use iroh::endpoint::{presets, ConnectError, ConnectingError, Connection, ConnectionError, Incoming, RecvStream, SendStream, TransportErrorCode};
 use iroh::{Endpoint, EndpointAddr};
@@ -727,107 +729,33 @@ pub fn frontend_loading(app: &AppHandle, label: &str) {
     });
 }
 
-/// Whether `path` stays inside `root` once symlinks are resolved (#138: a guest's request for
-/// "ext/etc/passwd" with `ext -> /` in the shared folder). A path that doesn't exist yet is judged
-/// by its nearest existing folder; a dangling symlink is refused (writing would follow it).
-fn path_inside(root: &Path, path: &Path) -> bool {
-    let Ok(root) = root.canonicalize() else { return false };
-    if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && path.canonicalize().is_err() {
-        return false;
-    }
-    let mut p = Some(path);
-    while let Some(c) = p {
-        if let Ok(real) = c.canonicalize() {
-            return real.starts_with(&root);
-        }
-        p = c.parent();
-    }
-    false
-}
 
-/// Whether a file name means the git folder, also in the spellings Windows and macOS resolve to it:
-/// any case, trailing dots/spaces, an NTFS stream (".git::$INDEX_ALLOCATION"), the 8.3 short name
-/// and characters HFS+ ignores.
-pub(crate) fn is_git_name(name: &str) -> bool {
-    name.split('\\').any(|part| {
-        let visible: String = part.chars().filter(|c| !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')).collect();
-        let base = visible.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).to_lowercase();
-        base == ".git" || base == "git~1"
-    })
-}
 
-fn has_git_part(path: &Path) -> bool {
-    path.components().any(|c| is_git_name(&c.as_os_str().to_string_lossy()))
-}
 
-/// Whether a guest may use `path`: inside `root` and not in a git folder, neither as written nor
-/// after resolving symlinks (`cfg -> .git/config`). Git config can run commands on the host.
-pub(crate) fn guest_path_ok(root: &Path, path: &Path) -> bool {
-    if !path_inside(root, path) || path.strip_prefix(root).is_ok_and(has_git_part) {
-        return false;
-    }
-    let Ok(real_root) = root.canonicalize() else { return false };
-    let mut p = Some(path);
-    while let Some(c) = p {
-        if let Ok(real) = c.canonicalize() {
-            return real.strip_prefix(&real_root).is_ok_and(|rel| !has_git_part(rel));
-        }
-        p = c.parent();
-    }
-    false
-}
 
 /// Host: checks a path a guest asked for against the shared folder (see `guest_path_ok`).
 #[tauri::command]
-pub fn collab_path_inside(app: AppHandle, window: tauri::WebviewWindow, root: String, path: String) -> bool {
-    guard(&app, &window, Some(&root)).is_ok() && guest_path_ok(Path::new(&root), Path::new(&path))
+pub async fn collab_path_inside(app: AppHandle, window: tauri::WebviewWindow, root: String, path: String) -> bool {
+    if guard(&app, &window, Some(&root)).is_err() {
+        return false;
+    }
+    // A project on an SSH server is checked there, where the symlinks are (#316).
+    if let Some((r, p)) = crate::remote::both(&root, &path) {
+        return r.call(omega_core::proto::Op::GuestPathOk { root: r.path.clone(), path: p }).await.unwrap_or(false);
+    }
+    guest_path_ok(Path::new(&root), Path::new(&path))
 }
 
-/// The most `collab_read_bounded` reads, whatever the caller asks for.
-const MAX_BOUNDED_READ: u64 = 8 * 1024 * 1024;
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BoundedRead {
-    Text { text: String },
-    TooLarge,
-    Binary,
-    Missing,
-}
 
-/// Reads a regular file of at most `max` bytes. The size is checked first and the read is bounded
-/// too, because the file can grow in between.
-fn read_bounded(path: &Path, max: u64) -> BoundedRead {
-    use std::io::Read;
-    let max = max.min(MAX_BOUNDED_READ);
-    let Ok(meta) = std::fs::metadata(path) else { return BoundedRead::Missing };
-    if !meta.is_file() {
-        return BoundedRead::Binary;
-    }
-    if meta.len() > max {
-        return BoundedRead::TooLarge;
-    }
-    let Ok(file) = std::fs::File::open(path) else { return BoundedRead::Missing };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return BoundedRead::Binary;
-    }
-    let mut bytes = Vec::new();
-    if file.take(max + 1).read_to_end(&mut bytes).is_err() {
-        return BoundedRead::Binary;
-    }
-    if bytes.len() as u64 > max {
-        return BoundedRead::TooLarge;
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => BoundedRead::Text { text },
-        _ => BoundedRead::Binary,
-    }
-}
 
 /// Host: a project file for a guest, with the same path check as every guest path.
 #[tauri::command]
 pub async fn collab_read_bounded(app: AppHandle, window: tauri::WebviewWindow, root: String, path: String, max: u64) -> Result<BoundedRead, String> {
     guard(&app, &window, Some(&root))?;
+    if let Some((r, p)) = crate::remote::both(&root, &path) {
+        return r.call(omega_core::proto::Op::GuestReadBounded { root: r.path.clone(), path: p, max }).await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         if !guest_path_ok(Path::new(&root), Path::new(&path)) {
             return BoundedRead::Missing;
@@ -838,154 +766,36 @@ pub async fn collab_read_bounded(app: AppHandle, window: tauri::WebviewWindow, r
     .map_err(|e| e.to_string())
 }
 
-/// A path with symlinks resolved as far as it exists; the missing rest is appended as written.
-fn resolve_lenient(path: &Path) -> std::path::PathBuf {
-    let mut rest = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(mut real) = cur.canonicalize() {
-            for part in rest.iter().rev() {
-                match part {
-                    std::path::Component::ParentDir => {
-                        real.pop();
-                    }
-                    std::path::Component::CurDir => {}
-                    other => real.push(other.as_os_str()),
-                }
-            }
-            return real;
-        }
-        let (Some(last), Some(parent)) = (cur.components().next_back(), cur.parent()) else { return path.to_path_buf() };
-        rest.push(last);
-        cur = parent;
-    }
-}
 
-/// Hook entries looked at for symlinks to scripts elsewhere.
-const HOOK_SCAN_LIMIT: usize = 256;
 
-/// What running a hook executes: the folder, husky's real scripts one level above its `_` folder,
-/// and the targets of symlinked hooks (`.git/hooks/pre-commit -> ../../scripts/check`).
-fn hook_roots(dir: &Path) -> Vec<std::path::PathBuf> {
-    let real = resolve_lenient(dir);
-    let mut roots = vec![real.clone()];
-    if real.file_name().is_some_and(|n| n == "_") {
-        if let Some(parent) = real.parent().filter(|p| p.file_name().is_some_and(|n| n == ".husky")) {
-            roots.push(parent.to_path_buf());
-        }
-    }
-    for folder in roots.clone() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten().take(HOOK_SCAN_LIMIT) {
-            if let Ok(target) = std::fs::read_link(entry.path()) {
-                roots.push(resolve_lenient(&folder.join(target)));
-            }
-        }
-    }
-    roots
-}
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct HooksCheck {
-    /// False if the hooks can't be determined: treat everything as protected.
-    ok: bool,
-    in_project: bool,
-    locked: Vec<bool>,
-    structural: Vec<bool>,
-}
 
-/// A path for comparing, in the one spelling the file system resolves its variants to. Matters for
-/// parts that don't exist yet, which `canonicalize` can't settle. Exact on Linux.
-fn spelling_key(path: &Path) -> std::path::PathBuf {
-    if !cfg!(any(windows, target_os = "macos")) {
-        return path.to_path_buf();
-    }
-    path.components()
-        .map(|c| match c {
-            std::path::Component::Normal(n) => std::ffi::OsString::from(name_key(&n.to_string_lossy())),
-            other => other.as_os_str().to_os_string(),
-        })
-        .collect()
-}
 
-/// Windows: any case, trailing dots and spaces, and an NTFS stream (`hooks::$INDEX_ALLOCATION`).
-#[cfg(windows)]
-fn name_key(name: &str) -> String {
-    name.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).to_lowercase()
-}
 
-/// macOS: APFS ignores case and Unicode normalization by default. On a case-sensitive volume this
-/// locks a few paths too many, which is the safe side. Upper then lower also folds `ß` and `ſ`.
-#[cfg(target_os = "macos")]
-fn name_key(name: &str) -> String {
-    let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
-    nfd.normalize(&nfd.normalize(name).to_uppercase().to_lowercase()).into_owned()
-}
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn name_key(name: &str) -> String {
-    name.to_string()
-}
 
-fn hooks_check(root: &str, paths: &[String]) -> HooksCheck {
-    let closed = || HooksCheck { ok: false, in_project: true, locked: vec![true; paths.len()], structural: vec![true; paths.len()] };
-    let Ok(dir) = crate::git::hooks_dir(root) else { return closed() };
-    let Ok(real_root) = Path::new(root).canonicalize() else { return closed() };
-    let mut roots = Vec::new();
-    if let Some(d) = dir {
-        roots = hook_roots(&d);
-        // A file the repository's config includes can set the hooks folder, or any command.
-        let Ok(includes) = crate::git::config_include_files(root) else { return closed() };
-        roots.extend(includes.iter().map(|f| resolve_lenient(f)));
-    }
-    let roots: Vec<_> = roots.iter().map(|r| spelling_key(r)).collect();
-    let real_root = spelling_key(&real_root);
-    let in_project = roots.iter().any(|r| r.strip_prefix(&real_root).is_ok_and(|rel| !has_git_part(rel)));
-    let real: Vec<_> = paths.iter().map(|p| spelling_key(&resolve_lenient(Path::new(p)))).collect();
-    let locked: Vec<bool> = real.iter().map(|p| roots.iter().any(|r| p.starts_with(r))).collect();
-    let structural = real.iter().zip(&locked).map(|(p, l)| *l || roots.iter().any(|r| r.starts_with(p))).collect();
-    HooksCheck { ok: true, in_project, locked, structural }
-}
 
 /// Host: which of these paths are the repository's effective hooks, by resolved path.
 #[tauri::command]
 pub async fn collab_hooks_check(app: AppHandle, window: tauri::WebviewWindow, root: String, paths: Vec<String>) -> Result<HooksCheck, String> {
     guard(&app, &window, Some(&root))?;
+    if let Some(r) = crate::remote::of(&root) {
+        // A path of another place can't be the server's hooks; it counts as locked to be safe.
+        let server: Option<Vec<String>> = paths.iter().map(|p| crate::remote::of(p).filter(|x| x.conn == r.conn).map(|x| x.path)).collect();
+        let Some(server) = server else { return Ok(HooksCheck { ok: false, in_project: true, locked: vec![true; paths.len()], structural: vec![true; paths.len()] }) };
+        return r.call(omega_core::proto::Op::GuestHooksCheck { root: r.path.clone(), paths: server }).await;
+    }
     tauri::async_runtime::spawn_blocking(move || hooks_check(&root, &paths)).await.map_err(|e| e.to_string())
 }
 
-/// Entries `tree_has_git` looks at before it gives up and answers "yes".
-const GIT_SCAN_LIMIT: usize = 200_000;
 
-/// Whether a folder holds a git folder at any depth, so deleting or moving it would change a nested
-/// repository. Symlinks aren't followed; what can't be read or scanned counts as "yes".
-fn tree_has_git(path: &Path, limit: usize) -> bool {
-    let Ok(meta) = path.symlink_metadata() else { return false };
-    if !meta.is_dir() {
-        return false;
-    }
-    let mut stack = vec![path.to_path_buf()];
-    let mut seen = 0;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { return true };
-        for entry in entries {
-            let Ok(entry) = entry else { return true };
-            seen += 1;
-            if seen > limit || is_git_name(&entry.file_name().to_string_lossy()) {
-                return true;
-            }
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                stack.push(entry.path());
-            }
-        }
-    }
-    false
-}
 
 /// Host: whether a guest's delete or rename of `path` would touch a nested git folder.
 #[tauri::command]
 pub async fn collab_tree_has_git(path: String) -> bool {
+    if let Some(r) = crate::remote::of(&path) {
+        return r.call(omega_core::proto::Op::GuestTreeHasGit { path: r.path.clone() }).await.unwrap_or(true);
+    }
     tauri::async_runtime::spawn_blocking(move || tree_has_git(Path::new(&path), GIT_SCAN_LIMIT)).await.unwrap_or(true)
 }
 
@@ -1014,9 +824,16 @@ pub async fn collab_conn_info(app: AppHandle, window: tauri::WebviewWindow, peer
     Some(ConnInfo { addr, direct: sel.is_ip(), rtt_ms: sel.rtt().as_millis() as u64 })
 }
 
+/// The hooks check with Omega's git.
+fn hooks_check(root: &str, paths: &[String]) -> HooksCheck {
+    core_hooks_check(&|p| crate::env::which(p).map(crate::env::command).unwrap_or_else(|| crate::env::command(p)), root, paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use omega_core::guest::{is_git_name, has_git_part, hook_roots, name_key, path_inside, resolve_lenient, spelling_key, HOOK_SCAN_LIMIT, MAX_BOUNDED_READ};
 
     #[test]
     fn another_window_cannot_cancel_a_guests_job() {

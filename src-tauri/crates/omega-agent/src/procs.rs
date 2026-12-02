@@ -393,7 +393,16 @@ struct Pty {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    guest: bool,
+    /// Input not yet taken by the program (bounded for guests).
+    queued: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Input a guest may queue for a program that stops reading, like Omega's local limit.
+const GUEST_QUEUE_BYTES: usize = 64 * 1024;
+/// A guest's shell output reaches Omega at most this fast (Omega's local pacing).
+const GUEST_OUTPUT_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
+const GUEST_OUTPUT_BURST: f64 = 128.0 * 1024.0;
 
 static PTYS: LazyLock<Mutex<HashMap<u64, Pty>>> = LazyLock::new(Default::default);
 
@@ -440,7 +449,8 @@ fn pty_command(cwd: &str, command: Option<&str>) -> portable_pty::CommandBuilder
     c
 }
 
-pub fn pty_spawn(pty: u64, cwd: Option<&str>, cols: u16, rows: u16, command: Option<&str>, env: &[(String, String)], tx: &Sender<Message>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+pub fn pty_spawn(pty: u64, cwd: Option<&str>, cols: u16, rows: u16, command: Option<&str>, env: &[(String, String)], guest: bool, tx: &Sender<Message>) -> Result<(), String> {
     use portable_pty::{PtySize, native_pty_system};
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
     let dir = cwd.map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(home);
@@ -455,16 +465,26 @@ pub fn pty_spawn(pty: u64, cwd: Option<&str>, cols: u16, rows: u16, command: Opt
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    PTYS.lock().unwrap().insert(pty, Pty { master: pair.master, writer: Arc::new(Mutex::new(writer)), child });
+    PTYS.lock().unwrap().insert(pty, Pty { master: pair.master, writer: Arc::new(Mutex::new(writer)), child, guest, queued: Default::default() });
     let tx = tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
+        let (mut tokens, mut last) = (GUEST_OUTPUT_BURST, std::time::Instant::now());
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if tx.send(Message::PtyData { pty, data: Bytes(buf[..n].to_vec()) }).is_err() {
                         return;
+                    }
+                    if guest {
+                        // The reader waits, so the PTY holds the program back (`yes`).
+                        let now = std::time::Instant::now();
+                        tokens = (tokens + now.duration_since(last).as_secs_f64() * GUEST_OUTPUT_BYTES_PER_SEC).min(GUEST_OUTPUT_BURST) - n as f64;
+                        last = now;
+                        if tokens < 0.0 {
+                            std::thread::sleep(std::time::Duration::from_secs_f64(-tokens / GUEST_OUTPUT_BYTES_PER_SEC));
+                        }
                     }
                 }
             }
@@ -477,10 +497,47 @@ pub fn pty_spawn(pty: u64, cwd: Option<&str>, cols: u16, rows: u16, command: Opt
 }
 
 pub fn pty_write(pty: u64, data: &[u8]) -> Result<(), String> {
-    let w = PTYS.lock().unwrap().get(&pty).map(|p| p.writer.clone()).ok_or("terminal does not exist")?;
+    use std::sync::atomic::Ordering;
+    let (w, guest, queued) = PTYS.lock().unwrap().get(&pty).map(|p| (p.writer.clone(), p.guest, p.queued.clone())).ok_or("terminal does not exist")?;
+    if guest && queued.load(Ordering::SeqCst) + data.len() > GUEST_QUEUE_BYTES {
+        return Err("pty:busy".into());
+    }
+    queued.fetch_add(data.len(), Ordering::SeqCst);
     // Written outside the map's lock: a full PTY buffer blocks only this terminal.
-    let mut w = w.lock().unwrap();
-    w.write_all(data).and_then(|_| w.flush()).map_err(|e| e.to_string())
+    let res = {
+        let mut w = w.lock().unwrap();
+        w.write_all(data).and_then(|_| w.flush()).map_err(|e| e.to_string())
+    };
+    queued.fetch_sub(data.len(), Ordering::SeqCst);
+    res
+}
+
+/// The foreground process's arguments, for Omega's check whether a shell waits for commands.
+pub fn pty_foreground(pty: u64) -> Option<Vec<String>> {
+    #[cfg(unix)]
+    {
+        let leader = PTYS.lock().unwrap().get(&pty)?.master.process_group_leader()?;
+        return process_args(leader);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pty;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_args(pid: i32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_args(pid: i32) -> Option<Vec<String>> {
+    let out = Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
+    let args: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+    (out.status.success() && !args.is_empty()).then_some(args)
 }
 
 pub fn pty_resize(pty: u64, cols: u16, rows: u16) -> Result<(), String> {
@@ -493,8 +550,40 @@ pub fn pty_resize(pty: u64, cols: u16, rows: u16) -> Result<(), String> {
 pub fn pty_kill(pty: u64) {
     let p = PTYS.lock().unwrap().remove(&pty);
     if let Some(mut p) = p {
+        // The shell leads its own session: end what runs in it too (background jobs, `nohup`).
+        #[cfg(unix)]
+        if let Some(pid) = p.child.process_id().map(|x| x as i32).filter(|x| *x > 1) {
+            if matches!(p.child.try_wait(), Ok(None)) {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            for _ in 0..3 {
+                let left = session_members(pid);
+                if left.is_empty() {
+                    break;
+                }
+                for m in left {
+                    unsafe { libc::kill(m, libc::SIGKILL) };
+                }
+            }
+        }
         let _ = p.child.kill();
     }
+}
+
+/// Process ids in the terminal session led by `sid`.
+#[cfg(target_os = "linux")]
+fn session_members(sid: i32) -> Vec<i32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+            stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(3)?.parse::<i32>().ok()) == Some(sid)
+        })
+        .collect()
 }
 
 pub fn pty_kill_all() {

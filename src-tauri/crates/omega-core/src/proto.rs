@@ -63,7 +63,12 @@ pub enum Op {
     Send { proc: u64, msg: String },
     Kill { proc: u64 },
     /// A terminal: the login shell, or `command` run by it, in `cwd`.
-    PtySpawn { pty: u64, cwd: Option<String>, cols: u16, rows: u16, command: Option<String>, env: Vec<(String, String)> },
+    /// `guest`: a shell granted to a Code Together guest: output is paced and at most 64 KiB of
+    /// input may wait (#316).
+    PtySpawn { pty: u64, cwd: Option<String>, cols: u16, rows: u16, command: Option<String>, env: Vec<(String, String)>, #[serde(default)] guest: bool },
+    /// The arguments of the terminal's foreground process (null if unknown), to tell a shell
+    /// waiting for commands from a running program.
+    PtyForeground { pty: u64 },
     PtyWrite { pty: u64, data: Bytes },
     PtyResize { pty: u64, cols: u16, rows: u16 },
     PtyKill { pty: u64 },
@@ -78,6 +83,21 @@ pub enum Op {
     SearchFiles { root: String, opts: crate::search::SearchOptions },
     /// Compiles a LaTeX document with the server's Tectonic (`content`: the editor's text of `path`).
     LatexCompile { path: String, content: String },
+    // ---- Code Together on a host's project on this server (#316): the host's guest checks, run here.
+    GuestPathOk { root: String, path: String },
+    GuestReadBounded { root: String, path: String, max: u64 },
+    GuestTreeHasGit { path: String },
+    GuestHooksCheck { root: String, paths: Vec<String> },
+    GuestSearch { token: u64, root: String, query: crate::guest::GuestQuery },
+    GuestMatching { token: u64, root: String, query: crate::guest::GuestQuery },
+    GuestList { token: u64, root: String },
+    GuestCancel { token: u64 },
+    GuestReadText { root: String, rel: String },
+    GuestWriteCheck { root: String, rel: String },
+    GuestWriteText { root: String, rel: String, expected: String, content: String },
+    GuestImage { root: String, rel: String },
+    GuestLatex { job: String, root: Option<String>, file: Option<String>, content: String, overlays: Vec<crate::guest_latex::Overlay> },
+    GuestLatexCancel { job: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

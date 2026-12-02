@@ -212,6 +212,9 @@ pub fn run() {
             remote::ssh_connect,
             remote::ssh_disconnect,
             remote::ssh_askpass_reply,
+            remote::ssh_forward,
+            remote::ssh_forwards,
+            remote::ssh_unforward,
         ])
         .build({
             let mut ctx = tauri::generate_context!();
