@@ -6,6 +6,8 @@
   import type { Suggestion } from "../lib/code/packages";
 
   let value = $state("");
+  let values = $state<string[]>([]);
+  let fieldEls = $state<HTMLInputElement[]>([]);
   let items = $state<Suggestion[]>([]);
   let hl = $state(-1);
   let loaded = $state(false);
@@ -61,6 +63,13 @@
         if (d.input?.multiline) input?.setSelectionRange(value.length, value.length);
         else input?.setSelectionRange(0, d.input?.selectUntil ?? value.length);
       });
+    } else if (d?.fields) {
+      values = d.fields.map((f) => f.value);
+      tick().then(() => {
+        const first = fieldEls[0];
+        first?.focus();
+        first?.setSelectionRange(first.value.length, first.value.length);
+      });
     } else if (d) {
       // Keep Enter/Escape away from the editor while an alert is open.
       tick().then(() => alertEl?.focus());
@@ -68,7 +77,7 @@
   });
 
   function close(v: string | null) {
-    ui.closeDialog(v, value);
+    ui.closeDialog(v, value, values);
     queueMicrotask(() => { if (!ui.dialog) ed.focus(); });
   }
 
@@ -89,7 +98,7 @@
 
 {#if ui.dialog}
   <div class="backdrop" role="presentation" onclick={() => close(null)}>
-    <div class="alert" class:wide={!!suggest} class:xwide={ui.dialog.input?.multiline} bind:this={alertEl} role="dialog" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+    <div class="alert" class:wide={!!suggest} class:xwide={ui.dialog.input?.multiline || !!ui.dialog.fields} bind:this={alertEl} role="dialog" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
       <div class="body">
         <h2>{ui.dialog.title}</h2>
         {#if ui.dialog.message}<p>{ui.dialog.message}</p>{/if}
@@ -112,6 +121,16 @@
               {/each}
             </div>
           {/if}
+        {/if}
+        {#if ui.dialog.fields}
+          <div class="fields">
+            {#each ui.dialog.fields as f, i (i)}
+              <label class="field">
+                <span>{f.label}</span>
+                <input class="mono" bind:this={fieldEls[i]} bind:value={values[i]} placeholder={f.placeholder} spellcheck="false" autocomplete="off" />
+              </label>
+            {/each}
+          </div>
         {/if}
       </div>
       <div class="buttons" style="--n: {ui.dialog.options.length}">
@@ -161,6 +180,10 @@
   h2 { margin: 0; font-size: 15px; font-weight: 600; }
   p { margin: 6px 0 0; font-size: 12.5px; color: var(--label-2); line-height: 1.4; white-space: pre-line; max-height: 50vh; overflow-y: auto; }
   input { width: 100%; margin-top: 14px; }
+  .fields { display: grid; gap: 10px; margin-top: 14px; text-align: left; }
+  .field { display: grid; gap: 5px; }
+  .field span { padding-left: 14px; font-size: 11.5px; font-weight: 600; color: var(--label-2); }
+  .field input.mono { margin-top: 0; font: 12.5px/1.55 var(--mono); }
   .buttons { display: grid; grid-template-columns: repeat(var(--n), 1fr); gap: 8px; padding: 0 14px 14px; }
   .buttons button { height: 38px; border-radius: 999px; font-size: 13.5px; font-weight: 500; background: rgba(var(--fg-rgb), 0.08); box-shadow: inset 0 1px 0 rgba(var(--hl-rgb), 0.06); }
   .buttons button:hover { background: rgba(var(--fg-rgb), 0.14); }

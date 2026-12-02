@@ -56,29 +56,72 @@ export async function refreshProject() {
   }
   const p = await detectProject(activeTab()?.path ?? null, app.root);
   if (s !== seq) return;
-  runner.project = p && withCustomRun(p);
+  runner.project = p && withCustomRun(p, activeTab()?.path ?? null);
   const v = await versionSettings(p);
   if (s === seq) runner.versions = v;
 }
 
-// ------------------------------------------------------------------ custom run command (per project)
+// ------------------------------------------------------------------ custom run command (#320)
 
-const runKey = (root: string) => `runCmd:${root}`;
-
-function customRunCmd(root: string): string | null {
-  try {
-    return localStorage.getItem(runKey(root));
-  } catch {
-    return null;
-  }
+/**
+ * What the user set instead of the detected Run: the command and, unless `build` is undefined
+ * (stored before #320: only the command was set), the build step before it; "" = none.
+ */
+interface RunOverride {
+  build?: string;
+  run: string;
 }
 
+/** A lone file keeps its own command: one per folder would also replace how its neighbours run. */
+const runKey = (p: Project, file: string | null) => `runCmd:${p.kind === "file" && file ? file : p.root}`;
+
+function readOverride(key: string): RunOverride | null {
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(key);
+  } catch {}
+  if (!raw) return null;
+  try {
+    const o = JSON.parse(raw);
+    if (o && typeof o.run === "string" && typeof o.build === "string") return { build: o.build, run: o.run };
+  } catch {}
+  return { run: raw };
+}
+
+const hasPlaceholder = (c: string | undefined) => !!c && /\{(file|out)\}/.test(c);
+
 /** Replaces the detected run action with the user's command, keeping the original for "reset". */
-function withCustomRun(p: Project): Project {
-  const cmd = p.isolated ? null : customRunCmd(p.root);
-  if (!cmd) return p;
-  // The build step stays: a custom command usually starts the same program with other arguments.
-  return { ...p, defaultRun: p.run, run: { id: "run", label: t("common.run"), cmd, pre: p.run?.pre, setup: p.run?.setup, prepare: p.run?.prepare, shortcut: p.run?.shortcut ?? "Shift+F10", usesFile: cmd.includes("{file}") || (!!p.run?.pre && p.run.usesFile) } };
+function withCustomRun(p: Project, file: string | null): Project {
+  // A lone file without a path has no key of its own, and an isolated one doesn't take the folder's.
+  const o = p.isolated || (p.kind === "file" && !file) ? null : readOverride(runKey(p, file));
+  if (!o) return p;
+  const keepBuild = o.build === undefined;
+  const pre = keepBuild ? p.run?.pre : o.build!.trim() || undefined;
+  return {
+    ...p,
+    defaultRun: p.run,
+    run: {
+      id: "run",
+      label: t("common.run"),
+      cmd: o.run,
+      pre,
+      // CMake configure belongs to the build step: without one, nothing is built.
+      setup: pre ? p.run?.setup : undefined,
+      prepare: p.run?.prepare,
+      out: p.run?.out,
+      shortcut: p.run?.shortcut ?? "Shift+F10",
+      usesFile: hasPlaceholder(o.run) || hasPlaceholder(pre) || (keepBuild && !!pre && !!p.run?.usesFile),
+    },
+  };
+}
+
+/** A command as the dialog shows it: the open file and the program built from it as placeholders. */
+export function asTemplate(cmd: string | undefined, file: string | null, out: string | undefined): string {
+  if (!cmd) return "";
+  let s = cmd;
+  if (out) s = s.replaceAll(q(out), "{out}");
+  if (file) s = s.replaceAll(q(file), "{file}");
+  return s;
 }
 
 export async function editRunCommand() {
@@ -88,11 +131,22 @@ export async function editRunCommand() {
   if (runnerRemote.project) return ui.toast(t("code.rb.runCmdOnHost"));
   // It would be stored for the folder and replace how the project's own files run.
   if (p.isolated) return ui.toast(t("code.lang.noCustomRun"));
-  const v = await ui.prompt(t("code.rb.runCmdTitle"), p.run?.cmd ?? "", t("code.rb.runCmdPlaceholder"), undefined, undefined, true);
-  if (v === null) return;
+  const file = activeTab()?.path ?? null;
+  if (p.kind === "file" && !file) return;
+  const out = p.run?.out ?? p.defaultRun?.out;
+  const tpl = (c: string | undefined) => asTemplate(c, file, out);
+  const v = await ui.form(t("code.rb.runCmdTitle"), t(out ? "code.rb.runCmdHintOut" : "code.rb.runCmdHint"), [
+    { label: t("code.rb.buildField"), value: tpl(p.run?.pre), placeholder: t("code.rb.buildPlaceholder") },
+    { label: t("code.rb.runField"), value: tpl(p.run?.cmd), placeholder: t("code.rb.runCmdPlaceholder") },
+  ]);
+  if (!v) return;
+  const [build, run] = v;
+  if (!run) return;
+  const def = p.defaultRun !== undefined ? p.defaultRun : p.run;
+  const key = runKey(p, file);
   try {
-    if (v === p.defaultRun?.cmd || (!p.defaultRun && v === p.run?.cmd)) localStorage.removeItem(runKey(p.root));
-    else localStorage.setItem(runKey(p.root), v);
+    if (build === tpl(def?.pre) && run === tpl(def?.cmd)) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify({ build, run } satisfies RunOverride));
   } catch {}
   await refreshProject();
 }
@@ -101,7 +155,7 @@ export async function resetRunCommand() {
   const p = runner.project;
   if (!p) return;
   try {
-    localStorage.removeItem(runKey(p.root));
+    localStorage.removeItem(runKey(p, activeTab()?.path ?? null));
   } catch {}
   await refreshProject();
 }
@@ -171,12 +225,12 @@ export async function runAction(action: Action | null | undefined, checkedArg?: 
 }
 
 /** Whether the action's command changes with the file it's started for. */
-export const fileDependent = (a: Action) => !!a.usesFile || !!a.cmd?.includes("{file}");
+export const fileDependent = (a: Action) => !!a.usesFile || hasPlaceholder(a.cmd) || hasPlaceholder(a.pre);
 
 /** Code Together host: the project as seen from `file`, without looking at the host's active tab. */
 export async function projectFor(file: string | null, workspace: string | null) {
   const p = await detectProject(file, workspace);
-  return p && withCustomRun(p);
+  return p && withCustomRun(p, file);
 }
 
 /** Code Together host: saves like Run does. False if the text of `file` didn't reach the disk. */
@@ -207,19 +261,25 @@ async function launch(a: Action, p: Project, activeFile: () => string | null | u
     }
     cmd = cmd.replace("{}", () => arg);
   }
-  // `{file}` in a (custom) command = the file open in the editor.
-  if (cmd.includes("{file}")) {
+  let pre = a.pre;
+  // `{file}` in a (custom) command = the file open in the editor; `{out}` = the program built from it.
+  if ([cmd, pre].some((c) => c?.includes("{file}"))) {
     const file = activeFile();
     if (!file) return ui.toast(t("code.rb.noFileOpen"), "error");
     // A function: `$&` or `$'` in a file name must not count as a replacement pattern.
     cmd = cmd.replaceAll("{file}", () => q(file));
+    pre = pre?.replaceAll("{file}", () => q(file));
+  }
+  if (a.out) {
+    const out = q(a.out);
+    cmd = cmd.replaceAll("{out}", () => out);
+    pre = pre?.replaceAll("{out}", () => out);
   }
   // Before anything starts: otherwise a build could run and only its program be refused.
-  if ([cmd, a.pre, a.setup?.cmd].some((c) => c && hasUnquotable(c))) return ui.toast(t("code.rb.unsafeName"), "error");
+  if ([cmd, pre, a.setup?.cmd].some((c) => c && hasUnquotable(c))) return ui.toast(t("code.rb.unsafeName"), "error");
   if (!(await ensureTools([...p.needs, ...(a.needs ?? [])], t("tools.purpose.run")))) return;
   await saveAll();
   // One-time setup (CMake configure) only while its marker is missing, so it's visible when it runs.
-  let pre = a.pre;
   if (a.setup && !(await fsApi.exists(joinPath(p.root, a.setup.unless)))) {
     if (pre) pre = `${a.setup.cmd} && ${pre}`;
     else cmd = `${a.setup.cmd} && ${cmd}`;
