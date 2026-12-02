@@ -13,12 +13,14 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("../fsWatch.svelte", () => ({ onFilesChanged: vi.fn() }));
 vi.mock("../tools.svelte", () => ({ ensureTools: vi.fn() }));
 vi.mock("@codemirror/lint", () => ({ setDiagnostics: (_s: unknown, d: unknown) => ({ diagnostics: d }) }));
-let finish: (r: unknown) => void = () => {};
-const invoked: string[] = [];
+// Hoisted: the SSH store's startup timer can call invoke while the imports below are still loading.
+const core = vi.hoisted(() => ({ finish: (_r: unknown) => {}, invoked: [] as string[] }));
+const invoked = core.invoked;
+const finish = (r: unknown) => core.finish(r);
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string) => {
-    invoked.push(cmd);
-    return cmd === "latex_available" ? Promise.resolve(true) : new Promise((res) => (finish = res));
+    core.invoked.push(cmd);
+    return cmd === "latex_available" ? Promise.resolve(true) : new Promise((res) => (core.finish = res));
   },
 }));
 
