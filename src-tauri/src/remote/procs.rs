@@ -35,6 +35,11 @@ pub fn forget(s: &Sink) {
     if let Ok(mut r) = RUNNING.lock() {
         r.remove(&(letter(s.kind), s.owner.clone(), s.id.clone()));
     }
+    if s.kind == SinkKind::Pty {
+        if let Ok(mut k) = PTY_KINDS.lock() {
+            k.remove(&(s.owner.clone(), s.id.clone()));
+        }
+    }
 }
 
 /// Replaces this connection's remote paths in a command line or argument by server paths
@@ -85,11 +90,25 @@ fn failed(c: &Arc<conn::Conn>, kind: SinkKind, owner: &str, id: &str, n: u64) {
 
 // ------------------------------------------------------------------ terminals
 
-pub async fn pty_spawn(app: AppHandle, owner: String, id: String, r: Remote, cols: u16, rows: u16, command: Option<String>) -> Result<(), String> {
+/// What a terminal on a server is, for what a Code Together guest may type into it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PtyKind {
+    Shell,
+    /// A Build/Run command.
+    Command,
+    /// A shell granted to a guest.
+    Guest,
+}
+
+static PTY_KINDS: LazyLock<Mutex<HashMap<(String, String), PtyKind>>> = LazyLock::new(Default::default);
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pty_spawn(app: AppHandle, owner: String, id: String, r: Remote, cols: u16, rows: u16, command: Option<String>, kind: PtyKind) -> Result<(), String> {
     let c = conn::get(&r.conn)?;
     let n = start(&c, &app, &owner, &id, SinkKind::Pty);
+    PTY_KINDS.lock().unwrap().insert((owner.clone(), id.clone()), kind);
     let command = command.map(|cmd| strip(&r.conn, &cmd));
-    let res = c.request(Op::PtySpawn { pty: n, cwd: Some(r.path.clone()), cols, rows, command, env: vec![] }, super::TIMEOUT).await;
+    let res = c.request(Op::PtySpawn { pty: n, cwd: Some(r.path.clone()), cols, rows, command, env: vec![], guest: kind == PtyKind::Guest }, super::TIMEOUT).await;
     if let Err(e) = res {
         failed(&c, SinkKind::Pty, &owner, &id, n);
         return Err(e);
@@ -112,6 +131,26 @@ pub fn pty_resize(owner: &str, id: &str, cols: u16, rows: u16) -> bool {
         }
         None => false,
     }
+}
+
+/// Input from a Code Together guest into a terminal on a server (see `pty::pty_write_guest`).
+/// `None` if `id` isn't one. `shell_waits`: whether these foreground arguments are a shell at its prompt.
+pub async fn pty_write_guest(owner: &str, id: &str, data: Vec<u8>, to: &str, shell_waits: fn(&[String]) -> bool) -> Option<Result<(), String>> {
+    let (c, n) = target(SinkKind::Pty, owner, id)?;
+    let kind = PTY_KINDS.lock().ok()?.get(&(owner.to_string(), id.to_string())).copied()?;
+    let allowed = match to {
+        "shell" => kind == PtyKind::Guest,
+        "task" => {
+            // Unknown counts as a shell, like locally.
+            let fg: Option<Vec<String>> = c.request(Op::PtyForeground { pty: n }, super::TIMEOUT).await.ok().and_then(|v| serde_json::from_value(v).ok()).flatten();
+            kind == PtyKind::Command && fg.is_some_and(|a: Vec<String>| !shell_waits(&a))
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Some(Err("pty:ended".into()));
+    }
+    Some(c.request(Op::PtyWrite { pty: n, data: omega_core::proto::Bytes(data) }, super::TIMEOUT).await.map(|_| ()))
 }
 
 pub fn pty_kill(owner: &str, id: &str) -> bool {

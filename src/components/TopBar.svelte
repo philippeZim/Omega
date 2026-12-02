@@ -67,15 +67,39 @@
     else ui.toast(t("app.folderGone"), "error");
   }
 
+  /** Asks for a port on the server and forwards it to this computer. */
+  async function askForward(id: string) {
+    const name = connLabel(connById(id), id);
+    const v = await ui.prompt(t("remote.forwardPrompt", { server: name }), "", "3000");
+    const port = Number(v);
+    if (!v) return;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return ui.toast(t("remote.err.bad_port"), "error");
+    try {
+      const local = await forwardPort(id, port);
+      ui.toast(t("remote.forwarded", { remote: String(port), server: name, local: String(local) }), "info", { label: t("remote.openShort"), run: () => void openUrl(`http://localhost:${local}/`) });
+    } catch (err) {
+      ui.toast(t("remote.forwardFailed", { error: sshErrorText(err) }), "error");
+    }
+  }
+
   // The project's SSH connection: a chip with its state next to the folder name.
   const sshRoot = $derived(isSshPath(app.root) ? sshParts(app.root) : null);
-  function sshMenu(e: MouseEvent) {
+  async function sshMenu(e: MouseEvent) {
     if (!sshRoot) return;
     const id = sshRoot.id;
     const up = ssh.state[id] === "connected";
-    ui.openMenu(below(e), [
+    const at = below(e);
+    await refreshForwards(id);
+    const forwards = ssh.forwards[id] ?? [];
+    ui.openMenu(at, [
       up ? { label: t("remote.disconnect"), action: () => void disconnect(id) } : { label: t("remote.reconnect"), action: () => void connect(id).catch((err) => ui.toast(t("remote.connectFailed", { name: connLabel(connById(id), id), error: String(err) }), "error")) },
       { label: t("remote.manage"), action: openManager },
+      { separator: true, label: "" },
+      { label: t("remote.forward"), action: () => void askForward(id), disabled: !up },
+      ...forwards.flatMap((f) => [
+        { label: t("remote.openForward", { remote: String(f.remote), local: String(f.local) }), action: () => void openUrl(`http://localhost:${f.local}/`) },
+        { label: t("remote.stopForward", { remote: String(f.remote) }), action: () => void stopForward(id, f.remote) },
+      ]),
       { separator: true, label: "" },
       { label: t("app.closeFolder"), action: () => setRoot(null) },
     ]);
@@ -92,7 +116,9 @@
   import { share } from "../lib/collab/share.svelte";
   import { focusTerm } from "../lib/terminal.svelte";
   import { showView, toggleView, isShown, toggleZone, zoneShown } from "../lib/layout.svelte";
-  import { ssh, isSshPath, sshParts, displayPath, connById, connLabel, connect, disconnect, openManager } from "../lib/remote/ssh.svelte";
+  import { ssh, isSshPath, sshParts, displayPath, connById, connLabel, connect, disconnect, openManager, refreshForwards, forwardPort, stopForward } from "../lib/remote/ssh.svelte";
+  import { openUrl } from "../lib/native";
+  import { sshErrorText } from "../lib/fsError";
 
   function toggleTerminalPanel() {
     toggleView("terminal");
@@ -235,7 +261,7 @@
   .ssh { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; color: var(--label-2); max-width: 200px; flex-shrink: 1; min-width: 0; transition: background 0.15s; }
   .ssh:hover { background: var(--fill-hover); color: var(--label); }
   .ssh span:not(.dot) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ssh .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--green); transition: background 0.2s; }
+  .ssh .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
   .ssh.off .dot { background: var(--red); }
   .ssh.busy .dot { background: var(--orange, #e0a030); }
   .branch span:not(.ab):not(.dirty) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -472,3 +472,54 @@ pub fn hidden_below(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).unwrap_or(path).components().any(|c| HIDDEN.contains(&c.as_os_str().to_string_lossy().as_ref()))
 }
 
+
+/// Watches a folder recursively. If a folder behind a symlink can't be read (`etc -> /etc` with an
+/// unreadable `sudoers.d`), the whole watch would fail: then it watches without following links.
+pub fn watch_tree<F>(path: &Path, handler: F) -> Result<notify::RecommendedWatcher, String>
+where
+    F: FnMut(notify::Result<notify::Event>) + Send + Clone + 'static,
+{
+    use notify::{Config, RecursiveMode, Watcher};
+    let mut w = notify::RecommendedWatcher::new(handler.clone(), Config::default()).map_err(err)?;
+    if w.watch(path, RecursiveMode::Recursive).is_ok() {
+        return Ok(w);
+    }
+    drop(w);
+    let mut w = notify::RecommendedWatcher::new(handler, Config::default().with_follow_symlinks(false)).map_err(err)?;
+    w.watch(path, RecursiveMode::Recursive).map_err(err)?;
+    Ok(w)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn a_linked_folder_that_cant_be_read_doesnt_stop_the_watch() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let proj = t.path().join("proj");
+        let locked = t.path().join("outside/locked");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(t.path().join("outside"), proj.join("link")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = watch_tree(&proj, move |e: notify::Result<notify::Event>| {
+            if let Ok(e) = e {
+                let _ = tx.send(e.paths);
+            }
+        });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _w = w.expect("watching works without following the link");
+        fs::write(proj.join("new.txt"), "x").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = false;
+        while !seen && std::time::Instant::now() < deadline {
+            if let Ok(paths) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                seen = paths.iter().any(|p| p.ends_with("new.txt"));
+            }
+        }
+        assert!(seen, "no event for the new file");
+    }
+}

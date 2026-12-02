@@ -9,8 +9,9 @@ import { openUrl } from "./native";
 import "@xterm/xterm/css/xterm.css";
 import { t, i18n } from "./i18n/index.svelte";
 import { hasUnquotable, q, IS_MAC } from "./platform";
-import { serverPaths } from "./remote/ssh.svelte";
+import { serverPaths, sshParts, serverLocalPort, forwardPort, forwardedUrl, connLabel, connById, isSshPath, ensureConnected, onConnected } from "./remote/ssh.svelte";
 import { sshErrorText } from "./fsError";
+import { ui } from "./ui.svelte";
 import { showView, hideView, toggleView } from "./layout.svelte";
 
 /** Set by the command registry: true if the key is an app shortcut that should bypass the shell. */
@@ -91,12 +92,31 @@ interface Instance {
   el: HTMLDivElement;
   spawned: boolean;
   cwd: string | null;
+  /** Where the shell was started (`cwd` or the project folder), to start it again there. */
+  spawnCwd?: string | null;
   pending: string[];
 }
 const instances = new Map<string, Instance>();
 /** PTY id → tab id. */
 const ptyTab = new Map<string, string>();
 const ptyOf = (id: string) => instances.get(id)?.pty ?? id;
+
+/**
+ * Opens a link from a terminal. In a terminal on an SSH server, `localhost` is the server: its
+ * port is forwarded to this computer first (a dev server's "http://localhost:5173", #316).
+ */
+async function openTermLink(id: string, uri: string) {
+  const conn = sshParts(instances.get(id)?.cwd)?.id;
+  const port = conn ? serverLocalPort(uri) : null;
+  if (!conn || !port) return openUrl(uri);
+  try {
+    const local = await forwardPort(conn, port);
+    if (local !== port) ui.toast(t("remote.forwarded", { remote: String(port), server: connLabel(connById(conn), conn), local: String(local) }));
+    await openUrl(forwardedUrl(uri, local));
+  } catch (e) {
+    ui.toast(t("remote.forwardFailed", { error: sshErrorText(e) }), "error");
+  }
+}
 
 /** Keyboard or paste input of a tab: a host terminal gets it via `onInput`, a view takes none. */
 function typeInto(id: string, data: string) {
@@ -134,6 +154,26 @@ listen<{ id: string; code: number | null }>("pty-exit", (e) => {
   if (!inst || !tab || inst.pty !== e.payload.id) return;
   if (inst.task) return finishTask(tab, inst, e.payload.code);
   tab.exited = true;
+  // A shell on an SSH server ends without a code when the connection drops: it starts again
+  // in the same folder once the server is back (#316).
+  const conn = e.payload.code === null && inst.kind === "shell" ? sshParts(inst.spawnCwd)?.id : undefined;
+  if (conn) {
+    inst.term.write(`\r\n\x1b[90m${t("remote.termLost")}\x1b[0m\r\n`);
+    const off = onConnected((c) => {
+      if (c !== conn) return;
+      off();
+      const cur = instances.get(tid!);
+      const container = cur?.el.parentElement;
+      if (!cur || cur !== inst || !container || !terms.tabs.some((x) => x.id === tid)) return;
+      tab.exited = false;
+      cur.spawned = false;
+      // The exit removed the PTY's tab mapping; the new shell's output must find the tab again.
+      ptyTab.set(cur.pty, tid!);
+      cur.term.reset();
+      void attach(tid!, container, cur.spawnCwd ?? null);
+    });
+    return;
+  }
   inst.term.write(`\r\n\x1b[90m${t("code.term.exited")}\x1b[0m\r\n`);
 });
 
@@ -215,7 +255,7 @@ export function newTerminal(cwd: string | null, kind: TermKind = "shell", title?
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
-  term.loadAddon(new WebLinksAddon((_e, uri) => openUrl(uri)));
+  term.loadAddon(new WebLinksAddon((_e, uri) => void openTermLink(id, uri)));
   // Ctrl+Shift+C / V copy & paste like other Linux terminals; Ctrl+C stays SIGINT.
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
@@ -279,7 +319,26 @@ export async function attach(id: string, container: HTMLElement, cwdFallback: st
   if (!inst.spawned) {
     inst.spawned = true;
     await leftoversKilled;
-    await invoke("pty_spawn", { id, cwd: inst.cwd ?? cwdFallback, cols: inst.term.cols, rows: inst.term.rows, kind: inst.kind, shell: inst.shell });
+    const cwd = inst.cwd ?? cwdFallback;
+    inst.spawnCwd = cwd;
+    // A terminal in a folder on an SSH server starts once the server is reachable (#316).
+    if (isSshPath(cwd) && !(await ensureConnected(cwd))) {
+      inst.spawned = false;
+      inst.term.write(`\x1b[2m${t("remote.termWaiting")}\x1b[0m\r\n`);
+      const off = onConnected((conn) => {
+        if (sshParts(cwd)?.id !== conn || inst.spawned || !instances.has(id)) return;
+        off();
+        inst.term.reset();
+        void attach(id, container, cwdFallback);
+      });
+      return;
+    }
+    try {
+      await invoke("pty_spawn", { id, cwd, cols: inst.term.cols, rows: inst.term.rows, kind: inst.kind, shell: inst.shell });
+    } catch (e) {
+      inst.term.write(`\x1b[31m${String(e).startsWith("ssh:") ? sshErrorText(e) : String(e)}\x1b[0m\r\n`);
+      return;
+    }
     for (const p of inst.pending) await invoke("pty_write", { id, data: p });
     inst.pending = [];
   }
