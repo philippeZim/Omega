@@ -27,7 +27,15 @@ interface DialogState {
   message?: string;
   options: ChoiceOption[];
   input?: { value: string; placeholder?: string; selectUntil?: number; suggest?: Suggest; multiline?: boolean };
-  resolve: (v: string | null, input?: string) => void;
+  /** Several labelled one-line fields (see `ui.form`). */
+  fields?: FormField[];
+  resolve: (v: string | null, input?: string, values?: string[]) => void;
+}
+
+export interface FormField {
+  label: string;
+  value: string;
+  placeholder?: string;
 }
 
 /** Dialogs waiting for the open one to close. */
@@ -91,6 +99,22 @@ export const ui = $state({
     });
   },
 
+  /** Labelled fields, e.g. a build and a run command; the trimmed values, or null when cancelled. Empty is allowed. */
+  form(title: string, message: string, fields: FormField[]): Promise<string[] | null> {
+    return new Promise((resolve) => {
+      openDialog({
+        title,
+        message,
+        options: [
+          { label: t("common.cancel"), value: "cancel" },
+          { label: t("common.ok"), value: "ok", primary: true },
+        ],
+        fields,
+        resolve: (v, _input, values) => resolve(v === "ok" ? fields.map((_, i) => (values?.[i] ?? "").replace(/\s*\n\s*/g, " ").trim()) : null),
+      });
+    });
+  },
+
   async confirm(title: string, message: string, confirmLabel = t("common.ok"), danger = false) {
     const r = await ui.choose(title, message, [
       { label: t("common.cancel"), value: "cancel" },
@@ -100,10 +124,10 @@ export const ui = $state({
   },
 
   /** Closes the open dialog with the chosen option (null: dismissed) and shows the next queued one. */
-  closeDialog(value: string | null, input?: string) {
+  closeDialog(value: string | null, input?: string, values?: string[]) {
     const d = ui.dialog;
     ui.dialog = queue.shift() ?? null;
-    d?.resolve(value, input);
+    d?.resolve(value, input, values);
   },
 
   openMenu(e: MouseEvent, items: MenuItem[]) {

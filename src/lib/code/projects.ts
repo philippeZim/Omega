@@ -38,6 +38,8 @@ export interface Action {
   usesFile?: boolean;
   /** Runs after saving, right before the command (refreshes a private copy of the file). */
   prepare?: () => Promise<void>;
+  /** The program a single-file build writes (unquoted): `{out}` in a custom command (#320). */
+  out?: string;
 }
 
 export interface Project {
@@ -264,8 +266,8 @@ const RUN = "Shift+F10", BUILD = "Ctrl+F9";
 const TSX_DLX = "pnpm dlx --allow-build=esbuild tsx";
 
 /** Action whose label and argument prompt follow the UI language (getters re-read the locale). */
-function act(id: string, label: Key, cmd: string, opts: { shortcut?: string; ask?: () => string; suggest?: Suggest; arg?: Action["arg"]; pre?: string; setup?: Action["setup"]; usesFile?: boolean; prepare?: Action["prepare"] } = {}): Action {
-  return { id, cmd, pre: opts.pre, setup: opts.setup, usesFile: opts.usesFile, prepare: opts.prepare, shortcut: opts.shortcut, suggest: opts.suggest, arg: opts.arg, get label() { return t(label); }, get ask() { return opts.ask?.(); } };
+function act(id: string, label: Key, cmd: string, opts: { shortcut?: string; ask?: () => string; suggest?: Suggest; arg?: Action["arg"]; pre?: string; setup?: Action["setup"]; usesFile?: boolean; prepare?: Action["prepare"]; out?: string } = {}): Action {
+  return { id, cmd, pre: opts.pre, setup: opts.setup, usesFile: opts.usesFile, prepare: opts.prepare, out: opts.out, shortcut: opts.shortcut, suggest: opts.suggest, arg: opts.arg, get label() { return t(label); }, get ask() { return opts.ask?.(); } };
 }
 const askPkg = (example: string) => () => t("code.act.askPackage", { example });
 const askPkgPlain = () => t("code.act.askPackagePlain");
@@ -517,13 +519,13 @@ export async function detectProject(file: string | null, workspace: string | nul
   const lang = langFor(file)?.id;
   const single = await singleFileRun(lang, file);
   if (!single) return null;
-  const [cmd, needs, pre] = single;
+  const [cmd, needs, pre, out] = single;
   return {
     kind: "file",
     root: dirname(file),
     needs,
     get label() { return t("code.project.file"); },
-    run: act("run", "common.run", cmd, { shortcut: RUN, pre, usesFile: true }),
+    run: act("run", "common.run", cmd, { shortcut: RUN, pre, usesFile: true, out }),
     build: pre ? act("build", "code.act.build", pre, { shortcut: BUILD, usesFile: true }) : null,
     test: lang === "go" && isGoTest(file) ? act("test", "code.act.test", cmd, { usesFile: true }) : null,
     more: [],
@@ -547,10 +549,16 @@ export function scalaCliRun(script: string | null): string {
 const C_COMPILER = () => (runTarget.os === "linux" ? "gcc" : "clang");
 const CXX_COMPILER = () => (runTarget.os === "linux" ? "g++" : "clang++");
 
-/** [run command, tools, compile step (run first in the Build terminal)] for a lone file. */
-async function singleFileRun(lang: LangId | undefined, file: string): Promise<[string, ToolId[], string?] | null> {
+/** [run command, tools, compile step (run first in the Build terminal), program it writes] for a lone file. */
+async function singleFileRun(lang: LangId | undefined, file: string): Promise<[string, ToolId[], string?, string?] | null> {
   const f = q(file);
-  const out = q(await tmpPath(exe(`omega-${basename(file).replace(/\.\w+$/, "")}`)));
+  const outPath = await tmpPath(exe(`omega-${basename(file).replace(/\.\w+$/, "")}`));
+  const out = q(outPath);
+  const r = await singleFileCommands(lang, file, f, out);
+  return r && (r[2] ? [r[0], r[1], r[2], outPath] : r);
+}
+
+async function singleFileCommands(lang: LangId | undefined, file: string, f: string, out: string): Promise<[string, ToolId[], string?] | null> {
   switch (lang) {
     // A server without uv still runs a lone script with its own Python (#314).
     case "python": return runIsRemote() && !(await which("uv")) && (await which("python3")) ? [`python3 ${f}`, []] : [`uv run ${f}`, ["uv"]];
