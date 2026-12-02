@@ -429,7 +429,7 @@ fn compile_job(tectonic: &Path, cache: &Path, req: &Request, cancel: &AtomicBool
     }
     let guard = RunGuard { cancel, deadline: started + MAX_TIME, max_output: MAX_OUTPUT };
     let mut run = |c: std::process::Command, _cached: bool| run_with_progress(c, emit, Some(&guard));
-    let result = run_and_collect(tectonic, &build, &root_dir, &root_name, started, &mut run);
+    let result = run_and_collect(&|p| crate::env::command(p), tectonic, &build, &root_dir, &root_name, started, &mut run);
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled");
     }

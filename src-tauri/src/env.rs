@@ -493,7 +493,12 @@ pub fn platform_info() -> Platform {
 }
 
 #[tauri::command]
-pub fn refresh_path() {
+pub async fn refresh_path(window: tauri::WebviewWindow) {
+    // The tools of an SSH project are looked up on its server (#315).
+    if let Some(r) = crate::proc::remote_project(&window) {
+        let _ = r.call::<()>(omega_core::proto::Op::RefreshEnv).await;
+        return;
+    }
     refresh();
 }
 

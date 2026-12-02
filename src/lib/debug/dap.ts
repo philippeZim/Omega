@@ -2,6 +2,23 @@
 import { invoke } from "@tauri-apps/api/core";
 import { onRpc } from "../rpc";
 import { t } from "../i18n/index.svelte";
+import { serverPaths, sshParts } from "../remote/ssh.svelte";
+
+/** Keys of DAP fields that hold a path of the adapter's machine (Source.path, runInTerminal's cwd). */
+const PATH_KEYS = new Set(["path", "cwd"]);
+
+/** An adapter's absolute path (POSIX or Windows) as a remote path of connection `conn`. */
+export function fromServer(conn: string, p: string): string {
+  if (/^[A-Za-z]:[\\/]/.test(p)) return `ssh://${conn}/${p.replace(/\\/g, "/")}`;
+  return p.startsWith("/") ? `ssh://${conn}${p}` : p;
+}
+
+/** Turns the adapter's paths in a message into remote paths, in place. */
+export function mapIncoming(conn: string, v: Json): Json {
+  if (Array.isArray(v)) v.forEach((x, i) => (v[i] = mapIncoming(conn, x)));
+  else if (v && typeof v === "object") for (const k of Object.keys(v)) v[k] = PATH_KEYS.has(k) && typeof v[k] === "string" ? fromServer(conn, v[k]) : mapIncoming(conn, v[k]);
+  return v;
+}
 
 type Json = any;
 
@@ -13,6 +30,8 @@ export class DapSession {
   alive = true;
   /** Set when this session was created by a `startDebugging` request of another session. */
   parent: DapSession | null = null;
+  /** The SSH connection when the adapter runs on a server: paths are translated both ways (#315). */
+  conn: string | null = null;
   private off: () => void;
 
   constructor(
@@ -26,7 +45,7 @@ export class DapSession {
   ) {
     this.id = `dap-${Math.random().toString(36).slice(2, 9)}`;
     this.off = onRpc(this.id, {
-      message: (m) => this.handle(m),
+      message: (m) => this.handle(this.conn ? mapIncoming(this.conn, m) : m),
       exit: () => {
         this.alive = false;
         for (const p of this.pending.values()) p.reject(new Error(t("code.dap.exited")));
@@ -39,6 +58,7 @@ export class DapSession {
   }
 
   spawnStdio(cmd: string, args: string[], cwd: string | null, env?: Record<string, string>) {
+    this.conn = sshParts(cwd)?.id ?? null;
     return invoke("proc_spawn", { id: this.id, cmd, args, cwd, env: env ?? null });
   }
 
@@ -47,7 +67,8 @@ export class DapSession {
   }
 
   private send(msg: Json) {
-    return invoke("proc_send", { id: this.id, msg: JSON.stringify(msg) });
+    const text = JSON.stringify(msg);
+    return invoke("proc_send", { id: this.id, msg: this.conn ? serverPaths(text) : text });
   }
 
   request<T = Json>(command: string, args?: Json, timeoutMs = 30000): Promise<T> {

@@ -43,10 +43,19 @@ fn main() {
     let watchers: Watchers = Default::default();
     let mut input = std::io::BufReader::new(std::io::stdin().lock());
     loop {
-        let req: Request = match proto::read_frame(&mut input) {
+        let raw: Value = match proto::read_frame(&mut input) {
             Ok(Some(r)) => r,
-            // Omega closed the connection, or sent something this agent can't read.
+            // Omega closed the connection, or the stream broke.
             Ok(None) | Err(_) => break,
+        };
+        let req: Request = match serde_json::from_value(raw.clone()) {
+            Ok(r) => r,
+            // A request this agent doesn't know (another version): answer it instead of ending.
+            Err(_) => {
+                let id = raw.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let _ = tx.send(Message::Reply { id, ok: None, err: Some("agent:unsupported".into()) });
+                continue;
+            }
         };
         let tx = tx.clone();
         let watchers = watchers.clone();
@@ -116,6 +125,10 @@ fn handle(op: Op, tx: &Sender<Message>, watchers: &Watchers) -> Result<Value, St
             Ok(json!(null))
         }
         Op::Which { cmd } => to(procs::which(&cmd).map(fs::norm)),
+        Op::RefreshEnv => {
+            procs::refresh_env();
+            Ok(json!(null))
+        }
         Op::Run { proc, cmd, args, cwd, env, stdin, timeout_ms } => to(procs::run(proc, &cmd, &args, cwd.as_deref(), &env, stdin, timeout_ms)?),
         Op::Spawn { proc, cmd, args, cwd, env, framed, tcp } => to(procs::spawn(proc, &cmd, &args, cwd.as_deref(), &env, framed, tcp, tx)?),
         Op::Connect { proc, port } => to(procs::connect(proc, port, tx)?),
@@ -153,6 +166,7 @@ fn handle(op: Op, tx: &Sender<Message>, watchers: &Watchers) -> Result<Value, St
             Ok(json!(null))
         }
         Op::SearchFiles { root, opts } => to(omega_core::search::matching_files(&root, &opts)?),
+        Op::LatexCompile { path, content } => to(procs::latex(&path, &content)?),
     }
 }
 

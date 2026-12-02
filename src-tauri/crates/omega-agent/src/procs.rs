@@ -8,15 +8,27 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 // ------------------------------------------------------------------ environment
 
 /// The login shell's environment, read once. A non-interactive `ssh` command doesn't read the
 /// profile, so `~/.local/bin`, nvm, cargo etc. would be missing from PATH otherwise.
-pub fn login_env() -> &'static HashMap<String, String> {
-    static ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
-    ENV.get_or_init(|| read_login_env().unwrap_or_else(|| std::env::vars().collect()))
+pub fn login_env() -> Arc<HashMap<String, String>> {
+    if let Some(e) = ENV.lock().unwrap().clone() {
+        return e;
+    }
+    // Read outside the lock: the profile can take seconds.
+    let e = Arc::new(read_login_env().unwrap_or_else(|| std::env::vars().collect()));
+    ENV.lock().unwrap().get_or_insert(e).clone()
+}
+
+static ENV: Mutex<Option<Arc<HashMap<String, String>>>> = Mutex::new(None);
+
+/// Reads the login environment again (a tool was just installed into a new PATH folder).
+pub fn refresh_env() {
+    let e = Arc::new(read_login_env().unwrap_or_else(|| std::env::vars().collect()));
+    *ENV.lock().unwrap() = Some(e);
 }
 
 #[cfg(unix)]
@@ -78,8 +90,9 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
     if cmd.is_empty() {
         return None;
     }
+    let env = login_env();
     let exts: Vec<String> = if cfg!(windows) {
-        login_env().get("PATHEXT").or(login_env().get("Pathext")).map(|s| s.split(';').map(|e| e.to_lowercase()).collect()).unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into()])
+        env.get("PATHEXT").or(env.get("Pathext")).map(|s| s.split(';').map(|e| e.to_lowercase()).collect()).unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into()])
     } else {
         Vec::new()
     };
@@ -96,7 +109,7 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
     if cmd.contains('/') || cmd.contains('\\') {
         return try_file(PathBuf::from(cmd));
     }
-    let path = login_env().get("PATH").or(login_env().get("Path")).cloned().unwrap_or_default();
+    let path = env.get("PATH").or(env.get("Path")).cloned().unwrap_or_default();
     std::env::split_paths(&path).find_map(|d| try_file(d.join(cmd)))
 }
 
@@ -114,7 +127,7 @@ fn is_executable(p: &Path) -> bool {
 pub fn command(cmd: &str, args: &[String], cwd: Option<&str>, env: &[(String, String)]) -> Result<Command, String> {
     let exe = which(cmd).ok_or_else(|| format!("proc:not_found:{cmd}"))?;
     let mut c = Command::new(exe);
-    c.env_clear().envs(login_env()).envs(env.iter().cloned()).args(args);
+    c.env_clear().envs(login_env().iter()).envs(env.iter().cloned()).args(args);
     c.current_dir(cwd.map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(home));
     #[cfg(windows)]
     {
@@ -124,10 +137,38 @@ pub fn command(cmd: &str, args: &[String], cwd: Option<&str>, env: &[(String, St
     Ok(c)
 }
 
+/// A program by its path, with the login environment.
+pub fn at(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env_clear().envs(login_env().iter());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
+/// Compiles a LaTeX document like Omega does locally, in `~/.omega-server/latex/<root hash>`.
+pub fn latex(path: &str, content: &str) -> Result<omega_core::latex::CompileResult, String> {
+    use std::hash::{Hash, Hasher};
+    let started = std::time::Instant::now();
+    let tectonic = which("tectonic").ok_or("TECTONIC_MISSING")?;
+    let src = PathBuf::from(path);
+    let root = omega_core::latex::find_root(&src, content);
+    let root_dir = root.parent().map(Path::to_path_buf).unwrap_or_else(home);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    let build = home().join(".omega-server").join("latex").join(format!("{:x}", h.finish()));
+    std::fs::create_dir_all(&build).map_err(|e| e.to_string())?;
+    let name = omega_core::latex::prepare_build(&build, &root, &root_dir, &src, content)?;
+    omega_core::latex::run_and_collect(&at, &tectonic, &build, &root_dir, &name, started, &mut |mut c, _| c.output())
+}
+
 /// git and other helpers by name, with the login environment.
 pub fn plain(program: &str) -> Command {
     let mut c = Command::new(which(program).unwrap_or_else(|| PathBuf::from(program)));
-    c.env_clear().envs(login_env());
+    c.env_clear().envs(login_env().iter());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -392,7 +433,7 @@ fn pty_command(cwd: &str, command: Option<&str>) -> portable_pty::CommandBuilder
         }
     };
     c.env_clear();
-    for (k, v) in login_env() {
+    for (k, v) in login_env().iter() {
         c.env(k, v);
     }
     c.cwd(cwd);

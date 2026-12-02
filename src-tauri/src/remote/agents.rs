@@ -26,44 +26,55 @@ fn native(triple: &str) -> bool {
     triple.starts_with(std::env::consts::ARCH) && triple.contains(os)
 }
 
-fn candidates(app: &AppHandle, triple: &str) -> Vec<PathBuf> {
+/// Places to look, in groups: the first group with a file wins (env override, bundled resources,
+/// builds for exactly this target, then this computer's own build as a development fallback).
+fn candidates(app: &AppHandle, triple: &str) -> Vec<Vec<PathBuf>> {
     let name = bundled_name(triple);
     let mut out = Vec::new();
     if let Some(d) = std::env::var_os("OMEGA_AGENT_DIR") {
-        out.push(Path::new(&d).join(&name));
+        out.push(vec![Path::new(&d).join(&name)]);
     }
     if let Ok(d) = app.path().resource_dir() {
-        out.push(d.join("agents").join(&name));
+        out.push(vec![d.join("agents").join(&name)]);
     }
     if cfg!(debug_assertions) {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        for profile in ["release", "debug"] {
-            out.push(target.join(triple).join(profile).join(exe(triple)));
-        }
+        out.push(["release", "debug"].iter().map(|p| target.join(triple).join(p).join(exe(triple))).collect());
         if native(triple) {
-            for profile in ["debug", "release"] {
-                out.push(target.join(profile).join(exe(triple)));
-            }
+            out.push(["debug", "release"].iter().map(|p| target.join(p).join(exe(triple))).collect());
         }
     }
     out
 }
 
-/// The agent binary for `triple`, or `ssh:no_agent:<triple>` if this build has none.
+/// The agent binary for `triple`, or `ssh:no_agent:<triple>` if this build has none. A development
+/// build takes the most recently built of its own agents, so a stale one never sneaks in.
 pub fn find(app: &AppHandle, triple: &str) -> Result<Vec<u8>, String> {
-    for p in candidates(app, triple) {
-        let gz = PathBuf::from(format!("{}.gz", p.display()));
-        if let Ok(data) = std::fs::read(&gz) {
-            use std::io::Read;
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(&data[..]).read_to_end(&mut out).map_err(|e| e.to_string())?;
-            return Ok(out);
+    let mut found: Vec<(PathBuf, bool)> = Vec::new();
+    for group in candidates(app, triple) {
+        for p in group {
+            let gz = PathBuf::from(format!("{}.gz", p.display()));
+            if gz.is_file() {
+                found.push((gz, true));
+            } else if p.is_file() {
+                found.push((p, false));
+            }
         }
-        if let Ok(data) = std::fs::read(&p) {
-            return Ok(data);
+        if !found.is_empty() {
+            break;
         }
     }
-    Err(format!("ssh:no_agent:{triple}"))
+    // Several builds for the same target (release and debug): the newest.
+    found.sort_by_key(|(p, _)| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+    let (path, gz) = found.into_iter().next().ok_or_else(|| format!("ssh:no_agent:{triple}"))?;
+    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    if !gz {
+        return Ok(data);
+    }
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(&data[..]).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 #[cfg(test)]

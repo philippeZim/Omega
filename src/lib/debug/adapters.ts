@@ -11,7 +11,7 @@ import { GO_DEBUG_FLAGS, goInfo, goRunTarget, isGoTest } from "../code/go";
 import { toolsDir, clientFor, fileUri, goPauseRoot, javaDebugBundles, javaTooOld, metalsPausedFor, ocamlPauseRoot, registerShadow } from "../code/lsp.svelte";
 import { onGuestChange, toolPausedBy } from "../collab/guestChanges";
 import { t, type Key } from "../i18n/index.svelte";
-import { exe, tmpPath, venvPython, IS_WIN, OS } from "../platform";
+import { exe, tmpPath, venvPython, runWin, runTarget } from "../platform";
 import { ensureTools, mojoInstallHint, withInstallProgress, type ToolId } from "../tools.svelte";
 
 type Json = any;
@@ -74,7 +74,7 @@ async function need(ids: ToolId[]) {
 async function findPython(root: string, ctx: Ctx): Promise<string> {
   const venvPy = venvPython(joinPath(root, ".venv"));
   if (await exists(venvPy)) return venvPy;
-  for (const c of IS_WIN ? ["python", "py"] : ["python3", "python"]) {
+  for (const c of runWin() ? ["python", "py"] : ["python3", "python"]) {
     const p = await which(c);
     // Windows' "python.exe" in WindowsApps is only a Store installer stub.
     if (p && !/WindowsApps/i.test(p)) return p;
@@ -176,7 +176,7 @@ async function earlybird(ctx: Ctx): Promise<string> {
   const find = () => (managed ? managedOcaml("ocamlearlybird") : which("ocamlearlybird"));
   let cmd = await find();
   if (!cmd) {
-    if (IS_WIN) throw new Error(t("tools.ocamlWindows"));
+    if (runWin()) throw new Error(t("tools.ocamlWindows"));
     const name = "Earlybird";
     if (!(await ctx.askInstall(name))) throw new Error(t("code.ad.required", { name }));
     ctx.log(t("code.ad.installing", { name }));
@@ -324,7 +324,7 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
       } else {
         await need(["cc"]);
         program = alone ? await ownProgram() : await tmpPath(exe(`omega-dbg-${basename(ctx.file).replace(/\.\w+$/, "")}`));
-        const linux = OS === "linux";
+        const linux = runTarget.os === "linux";
         const cc = lang === "c" ? (linux ? "gcc" : "clang") : linux ? "g++" : "clang++";
         // `-x` makes the compiler take the real file whatever its name, so debug info points at it.
         await capture(cc, ["-g", "-O0", ...(lang === "cpp" ? ["-std=c++20"] : []), ...(alone ? ["-x", lang === "c" ? "c" : "c++"] : []), ctx.file, "-o", program, ...(lang === "c" && linux ? ["-lm"] : [])], root, ctx);
@@ -346,7 +346,7 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
       const shadow = alone ? await ownCopy() : undefined;
       const launch: Json = { type: "pwa-node", request: "launch", name: "Node", program: shadow?.copy ?? ctx.file, cwd: root, console: "integratedTerminal", sourceMaps: true, skipFiles: ["<node_internals>/**"] };
       if (lang === "typescript") {
-        const tsx = joinPath(root, IS_WIN ? "node_modules/.bin/tsx.cmd" : "node_modules/.bin/tsx");
+        const tsx = joinPath(root, runWin() ? "node_modules/.bin/tsx.cmd" : "node_modules/.bin/tsx");
         if (await exists(tsx)) launch.runtimeExecutable = tsx;
         else {
           // One node process with tsx's loader. Through `pnpm dlx` the debugger attaches to pnpm,
