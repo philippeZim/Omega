@@ -9,6 +9,8 @@ import { openUrl } from "./native";
 import "@xterm/xterm/css/xterm.css";
 import { t, i18n } from "./i18n/index.svelte";
 import { hasUnquotable, q, IS_MAC } from "./platform";
+import { serverPaths } from "./remote/ssh.svelte";
+import { sshErrorText } from "./fsError";
 import { showView, hideView, toggleView } from "./layout.svelte";
 
 /** Set by the command registry: true if the key is an app shortcut that should bypass the shell. */
@@ -399,7 +401,7 @@ export function runTask(kind: "build" | "run", cmd: string, cwd: string | null, 
   delete inst.el.dataset.guestText;
   inst.term.reset();
   const refused = hasUnquotable(cmd);
-  echo(inst, refused ? `\x1b[31m${t("code.rb.unsafeName")}${RESET}\r\n` : `${DIM}$ ${cmd.replace(/\r?\n/g, " ")}${RESET}\r\n`);
+  echo(inst, refused ? `\x1b[31m${t("code.rb.unsafeName")}${RESET}\r\n` : `${DIM}$ ${serverPaths(cmd).replace(/\r?\n/g, " ")}${RESET}\r\n`);
   // Started for a Code Together guest: the host's panel and terminal tab stay as they are.
   if (!opts.background) {
     terms.active = tab.id;
@@ -420,7 +422,7 @@ export function runTask(kind: "build" | "run", cmd: string, cwd: string | null, 
     .catch((e) => {
       if (inst.pty !== pty) return;
       ptyTab.delete(pty);
-      echo(inst, `\x1b[31m${String(e)}${RESET}\r\n`);
+      echo(inst, `\x1b[31m${String(e).startsWith("ssh:") ? sshErrorText(e) : String(e)}${RESET}\r\n`);
       const tb = terms.tabs.find((x) => x.id === id);
       if (tb) finishTask(tb, inst, 127);
     });

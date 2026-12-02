@@ -1,8 +1,11 @@
 //! omega-agent: started by Omega over SSH on the server, it answers file requests on stdin/stdout
 //! (see `omega_core::proto`). It opens no port and ends when Omega closes the connection.
 
+mod procs;
+
 use omega_core::fs;
 use omega_core::proto::{self, Bytes, Hello, Message, Op, Request};
+use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +14,19 @@ use std::sync::{Arc, Mutex};
 
 type Watchers = Arc<Mutex<HashMap<u64, notify::RecommendedWatcher>>>;
 
+/// Cancel flags of running searches.
+static SEARCHES: std::sync::LazyLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = std::sync::LazyLock::new(Default::default);
+
 fn main() {
+    // Run by the login shell to report its environment (see `procs::login_env`).
+    if std::env::args().nth(1).as_deref() == Some("--print-env") {
+        procs::print_env();
+        return;
+    }
+    // Read in the background right away: the first program start shouldn't wait for the profile.
+    std::thread::spawn(|| {
+        procs::login_env();
+    });
     let (tx, rx) = mpsc::channel::<Message>();
     // One writer, so frames of parallel replies never interleave.
     let writer = std::thread::spawn(move || {
@@ -46,6 +61,9 @@ fn main() {
         });
     }
     drop(tx);
+    // Omega is gone: nothing it started may keep running on the server.
+    procs::kill_all();
+    procs::pty_kill_all();
     // Watchers hold senders too; exit instead of waiting for them.
     let _ = writer;
     std::process::exit(0);
@@ -97,6 +115,44 @@ fn handle(op: Op, tx: &Sender<Message>, watchers: &Watchers) -> Result<Value, St
             watchers.lock().map_err(|e| e.to_string())?.remove(&watch);
             Ok(json!(null))
         }
+        Op::Which { cmd } => to(procs::which(&cmd).map(fs::norm)),
+        Op::Run { proc, cmd, args, cwd, env, stdin, timeout_ms } => to(procs::run(proc, &cmd, &args, cwd.as_deref(), &env, stdin, timeout_ms)?),
+        Op::Spawn { proc, cmd, args, cwd, env, framed, tcp } => to(procs::spawn(proc, &cmd, &args, cwd.as_deref(), &env, framed, tcp, tx)?),
+        Op::Connect { proc, port } => to(procs::connect(proc, port, tx)?),
+        Op::Send { proc, msg } => to(procs::send(proc, &msg)?),
+        Op::Kill { proc } => {
+            procs::kill(proc);
+            Ok(json!(null))
+        }
+        Op::PtySpawn { pty, cwd, cols, rows, command, env } => to(procs::pty_spawn(pty, cwd.as_deref(), cols, rows, command.as_deref(), &env, tx)?),
+        Op::PtyWrite { pty, data } => to(procs::pty_write(pty, &data.0)?),
+        Op::PtyResize { pty, cols, rows } => to(procs::pty_resize(pty, cols, rows)?),
+        Op::PtyKill { pty } => {
+            procs::pty_kill(pty);
+            Ok(json!(null))
+        }
+        Op::Git { root, args } => to(omega_core::git::git(&procs::plain, &root, args)?),
+        Op::GitStatus { root } => to(omega_core::git::status(&procs::plain, &root)?),
+        Op::GitHeadFile { root, path } => to(omega_core::git::head_file(&procs::plain, &root, path, fs::MAX_TEXT_FILE)?),
+        Op::GitBlame { root, path, contents, no_textconv } => to(omega_core::git::blame(&procs::plain, root, path, contents, no_textconv)?),
+        Op::Search { search, root, opts } => {
+            let flag = Arc::new(AtomicBool::new(false));
+            SEARCHES.lock().map_err(|e| e.to_string())?.insert(search, flag.clone());
+            let cancelled = || flag.load(Ordering::SeqCst);
+            let mut emit = |hits: Vec<omega_core::search::Hit>| {
+                let _ = tx.send(Message::SearchHits { search, hits });
+            };
+            let sum = omega_core::search::search_streaming(&root, &opts, &cancelled, &mut emit);
+            SEARCHES.lock().map_err(|e| e.to_string())?.remove(&search);
+            to(sum)
+        }
+        Op::SearchCancel { search } => {
+            if let Some(f) = SEARCHES.lock().map_err(|e| e.to_string())?.get(&search) {
+                f.store(true, Ordering::SeqCst);
+            }
+            Ok(json!(null))
+        }
+        Op::SearchFiles { root, opts } => to(omega_core::search::matching_files(&root, &opts)?),
     }
 }
 

@@ -239,14 +239,31 @@ fn drop_sources_in(dir: &Path, keep: &Path, top: bool) {
 
 /// The private folder for `file` (`part`: "run", "bin" or "lsp").
 #[tauri::command]
-pub fn lang_workdir(window: tauri::WebviewWindow, file: String, part: String) -> Result<String, String> {
+pub async fn lang_workdir(window: tauri::WebviewWindow, file: String, part: String) -> Result<String, String> {
+    // A file on an SSH server builds in a folder on that server (#314).
+    if let Some(r) = crate::remote::of(&file) {
+        let id = hex(&Sha256::digest(file.as_bytes())[..12]);
+        return crate::remote::procs::work_dir(window.label(), &r, &id, part_name(&part)?).await;
+    }
     Ok(norm(file_dir(&base()?.join(window.label()), &file, part_name(&part)?)?))
 }
 
 /// Copies `file` as `name` into its private folder and returns the copy's path. With `link`, what
 /// lies next to the file is linked beside the copy.
 #[tauri::command]
-pub fn lang_copy(window: tauri::WebviewWindow, file: String, part: String, name: String, link: bool) -> Result<String, String> {
+pub async fn lang_copy(window: tauri::WebviewWindow, file: String, part: String, name: String, link: bool) -> Result<String, String> {
+    if let Some(r) = crate::remote::of(&file) {
+        if !valid_rel(&name) {
+            return Err("invalid name".into());
+        }
+        let id = hex(&Sha256::digest(file.as_bytes())[..12]);
+        let dir = crate::remote::procs::work_dir(window.label(), &r, &id, part_name(&part)?).await?;
+        let to = format!("{dir}/{name}");
+        let bytes = r.call_bytes(omega_core::proto::Op::ReadView { path: r.path.clone() }).await?;
+        let dest = crate::remote::of(&to).ok_or("invalid folder")?;
+        dest.call::<()>(omega_core::proto::Op::WriteFile { path: dest.path.clone(), data: omega_core::proto::Bytes(bytes) }).await?;
+        return Ok(to);
+    }
     let dir = file_dir(&base()?.join(window.label()), &file, part_name(&part)?)?;
     let copy = copy_into(&dir, &file, &name, link)?;
     if part == "lsp" {

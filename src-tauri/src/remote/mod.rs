@@ -5,6 +5,7 @@
 mod agents;
 pub mod askpass;
 mod conn;
+pub mod procs;
 mod ssh;
 mod store;
 
@@ -55,7 +56,7 @@ pub fn of(path: &str) -> Option<Remote> {
 }
 
 /// The longest any request may take before the frontend gets `ssh:timeout`.
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl Remote {
     /// Sends `op` to the agent and decodes its answer.

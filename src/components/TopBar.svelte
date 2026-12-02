@@ -44,9 +44,8 @@
       { label: t("remote.open") + "…", action: openManager },
       { label: t("app.newProject") + "…", action: openNewProject },
       { label: t("app.cloneRepo"), action: cloneRepo },
-      // Git doesn't run on an SSH server yet (#314).
-      ...(app.root && !git.repo && !isSshPath(app.root) ? [{ label: t("app.initRepo"), action: initRepo }] : []),
-      ...(app.root && !isSshPath(app.root) ? [{ label: t("app.publishGitHub"), action: publishGitHub }] : []),
+      ...(app.root && !git.repo ? [{ label: t("app.initRepo"), action: initRepo }] : []),
+      ...(app.root ? [{ label: t("app.publishGitHub"), action: publishGitHub }] : []),
       ...(recents.length ? [{ separator: true, label: "" }, ...recents.map((f) => ({ label: pretty(f), action: () => openRecent(f) }))] : []),
       ...(app.root ? [{ separator: true, label: "" }, { label: t("app.closeFolder"), action: () => setRoot(null) }] : []),
     ]);

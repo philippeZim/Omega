@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped whenever a message changes incompatibly. Omega refuses an agent that speaks another one.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Written by the agent before its first frame. Anything a login script prints on stdout comes
 /// before it and is skipped (or shown as the error if the agent never starts).
@@ -46,6 +46,34 @@ pub enum Op {
     ListFiles { root: String },
     Watch { watch: u64, path: String },
     Unwatch { watch: u64 },
+    // ---- Processes (#314). `proc` and `pty` ids are picked by Omega, unique per connection.
+    /// The full path of a program on the server's PATH (the login shell's), or null.
+    Which { cmd: String },
+    /// Runs a program to its end. With `proc` set, `Kill` can stop it early.
+    Run { proc: Option<u64>, cmd: String, args: Vec<String>, cwd: Option<String>, env: Vec<(String, String)>, stdin: Option<Bytes>, timeout_ms: Option<u64> },
+    /// Starts a program and keeps it running. `framed`: stdout carries `Content-Length` messages
+    /// (language servers, debug adapters), sent as `ProcMsg`; otherwise stdout and stderr lines
+    /// come as `ProcLine`. `tcp`: `{port}` in `args` becomes a free port, which the reply returns.
+    Spawn { proc: u64, cmd: String, args: Vec<String>, cwd: Option<String>, env: Vec<(String, String)>, framed: bool, tcp: bool },
+    /// Opens a `Content-Length` framed TCP connection to a port on the server (debug adapters).
+    Connect { proc: u64, port: u16 },
+    /// Writes one framed message to a `Spawn`ed (framed) program or a `Connect`ion.
+    Send { proc: u64, msg: String },
+    Kill { proc: u64 },
+    /// A terminal: the login shell, or `command` run by it, in `cwd`.
+    PtySpawn { pty: u64, cwd: Option<String>, cols: u16, rows: u16, command: Option<String>, env: Vec<(String, String)> },
+    PtyWrite { pty: u64, data: Bytes },
+    PtyResize { pty: u64, cols: u16, rows: u16 },
+    PtyKill { pty: u64 },
+    // ---- Git and search, run by the agent with the same code as locally.
+    Git { root: String, args: Vec<String> },
+    GitStatus { root: String },
+    GitHeadFile { root: String, path: String },
+    GitBlame { root: String, path: String, contents: Option<String>, no_textconv: bool },
+    /// Streams `SearchHits`; the reply is the `Summary` (null if cancelled).
+    Search { search: u64, root: String, opts: crate::search::SearchOptions },
+    SearchCancel { search: u64 },
+    SearchFiles { root: String, opts: crate::search::SearchOptions },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -61,6 +89,52 @@ pub enum Message {
     },
     /// A debounced batch of changes below a watched folder, like the local `fs-changed` event.
     Changed { watch: u64, dirs: Vec<String>, files: Vec<String> },
+    ProcMsg { proc: u64, msg: String },
+    ProcLine { proc: u64, err: bool, line: String },
+    ProcExit { proc: u64, code: Option<i32> },
+    PtyData { pty: u64, data: Bytes },
+    PtyExit { pty: u64, code: Option<i32> },
+    SearchHits { search: u64, hits: Vec<crate::search::Hit> },
+}
+
+/// Output of `Op::Run` (and of git commands).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Captured {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Reads one `Content-Length` framed message body (LSP/DAP). `None` at the end of the stream or a
+/// read error. Other headers are ignored, blank lines before the header block skipped.
+pub fn read_lsp_message<R: io::BufRead>(reader: &mut R) -> Option<Vec<u8>> {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            if len.is_some() {
+                break;
+            }
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Content-Length:") {
+            len = v.trim().parse::<usize>().ok();
+        }
+    }
+    let mut body = vec![0u8; len?];
+    reader.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
+/// Writes one `Content-Length` framed message.
+pub fn write_lsp_message<W: Write>(w: &mut W, msg: &str) -> io::Result<()> {
+    write!(w, "Content-Length: {}\r\n\r\n{}", msg.len(), msg)?;
+    w.flush()
 }
 
 /// The agent's answer to `Op::Hello`.
