@@ -5,6 +5,25 @@ import { emit } from "@tauri-apps/api/event";
 vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn() } }));
 vi.mock("../tools.svelte", () => ({ ensureTools: async () => true, withInstallProgress: async (_i: string, _n: string, f: () => any) => f(), serverProgressId: (k: string) => k }));
 
+// ---------------------------------------------------------------- watched files (#318)
+
+describe("watchedChanges", () => {
+  test("files in a folder whose listing changed are created or deleted, others changed", async () => {
+    const onDisk = new Set(["/p/src/new.py"]);
+    const r = await L.watchedChanges(["/p/src/new.py", "/p/src/gone.py", "/p/a.py"], ["/p/src"], async (f) => onDisk.has(f));
+    expect(r).toEqual([
+      { path: "/p/src/new.py", type: 1 },
+      { path: "/p/src/gone.py", type: 3 },
+      { path: "/p/a.py", type: 2 },
+    ]);
+  });
+
+  test("a failed check counts as created, so the server looks again", async () => {
+    const r = await L.watchedChanges(["ssh://b/p/x.py"], ["ssh://b/p"], async () => Promise.reject("ssh:disconnected"));
+    expect(r).toEqual([{ path: "ssh://b/p/x.py", type: 1 }]);
+  });
+});
+
 // ---------------------------------------------------------------- URIs (pure)
 
 describe("fileUri / uriPath", () => {
@@ -27,6 +46,27 @@ describe("fileUri / uriPath", () => {
     expect(L.uriPath("file:///C%3A/Users/me/a%20b.c")).toBe("C:/Users/me/a b.c");
     // Normalised back to our own spelling.
     expect(L.fileUri(L.uriPath("file:///C:/x/a.c"))).toBe("file:///c%3A/x/a.c");
+  });
+
+  // #315: files on an SSH server.
+  test.each([
+    ["ssh://box1/home/me/a b.py", "omega-ssh://box1/home/me/a%20b.py"],
+    ["ssh://w/C:/Users/me/x.c", "omega-ssh://w/c%3A/Users/me/x.c"],
+  ])("remote %s ⇄ %s", (path, uri) => {
+    expect(L.fileUri(path)).toBe(uri);
+    expect(L.uriPath(uri)).toBe(path);
+  });
+
+  test("a remote server's messages are translated both ways", () => {
+    const u = L.sshUris("box1");
+    const out = u.out(JSON.stringify({ rootUri: L.fileUri("ssh://box1/srv/app"), rootPath: "ssh://box1/srv/app", other: "ssh://box2/x" }));
+    expect(JSON.parse(out)).toEqual({ rootUri: "file:///srv/app", rootPath: "/srv/app", other: "ssh://box2/x" });
+    const back = JSON.parse(u.in('{"uri":"file:///srv/app/a%20b.py","esc":"file:\\/\\/\\/srv/x"}'));
+    expect(L.uriPath(back.uri)).toBe("ssh://box1/srv/app/a b.py");
+    expect(back.esc).toBe("omega-ssh://box1/srv/x");
+    // A Windows server's URIs.
+    expect(L.uriPath(JSON.parse(L.sshUris("w").in('"file:///C:/Users/a.c"')))).toBe("ssh://w/C:/Users/a.c");
+    expect(JSON.parse(L.sshUris("w").out(JSON.stringify(L.fileUri("ssh://w/C:/Users/a.c"))))).toBe("file:///c%3A/Users/a.c");
   });
 });
 

@@ -1,4 +1,5 @@
 /** Git integration (PyCharm-like, simple): status, commit (+push), pull, branches, rollback. */
+import { onConnected } from "../remote/ssh.svelte";
 import { ensureTools } from "../tools.svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { openDialog } from "../native";
@@ -565,6 +566,8 @@ export async function publishGitHub() {
 
 let poll: number | undefined;
 export function startGitWatch() {
+  // A repository on an SSH server can be read once its connection is up (#314).
+  onConnected(() => refresh());
   clearInterval(poll);
   refresh();
   poll = window.setInterval(() => document.hasFocus() && refresh(), 4000);

@@ -11,6 +11,11 @@
   import { shortcutLabel } from "../../lib/commands.svelte";
   import { externalDrop, listenExternalDrops, pasteInto } from "../../lib/fileImport.svelte";
   import { onMount } from "svelte";
+  import { ssh, isSshPath, sshParts, connById, connLabel, connect, openManager, stopReconnect } from "../../lib/remote/ssh.svelte";
+
+  // A folder on an SSH server shows its connection state until the server answers (#312).
+  const remote = $derived(isSshPath(app.root) ? sshParts(app.root) : null);
+  const offline = $derived(remote && ssh.state[remote.id] !== "connected" ? remote : null);
 
   // Files dragged in from a file manager are copied into the folder under the pointer (#299).
   onMount(listenExternalDrops);
@@ -76,6 +81,17 @@
     <div class="tree" role="tree" tabindex="-1" oncontextmenu={guestRootMenu}>
       <RemoteTree />
     </div>
+  {:else if app.root && offline}
+    <div class="empty">
+      {#if ssh.state[offline.id] === "connecting"}
+        <p>{t("remote.connecting")}</p>
+      {:else}
+        <p>{t("remote.notConnected", { name: connLabel(connById(offline.id), offline.id) })}</p>
+        {#if ssh.error[offline.id]}<p class="err">{ssh.error[offline.id]}</p>{/if}
+        {#if ssh.retry[offline.id]}<p class="hint">{t("remote.reconnecting", { s: String(ssh.retry[offline.id]) })}</p>{/if}
+        <button class="btn primary" onclick={() => { stopReconnect(offline.id); connect(offline.id).catch(() => {}); }}>{t("remote.connect")}</button>
+      {/if}
+    </div>
   {:else if app.root}
     <div class="head">
       <!-- Full path on hover: long names are cut off (#40). -->
@@ -100,6 +116,7 @@
       <p>{t("app.noFolderOpen")}</p>
       <button class="btn primary" onclick={openFolder}>{t("app.openFolder")}</button>
       {#if shortcutLabel("file.openFolder")}<span class="hint">{shortcutLabel("file.openFolder")}</span>{/if}
+      <button class="btn" onclick={openManager}>{t("remote.open")}…</button>
     </div>
   {/if}
 </div>
@@ -148,6 +165,7 @@
     color: var(--label-2);
   }
   .empty p { margin: 0; }
+  .empty .err { max-width: 100%; padding: 0 12px; box-sizing: border-box; font-size: 12px; text-align: center; color: var(--red); white-space: pre-wrap; overflow-wrap: anywhere; }
   .hint { font-size: 11px; color: var(--label-3); }
   .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 </style>

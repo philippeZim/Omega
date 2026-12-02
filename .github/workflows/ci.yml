@@ -52,6 +52,7 @@ jobs:
         run: |
           cargo check --all-targets
           cargo test --lib
+          cargo test -p omega-core -p omega-agent
 
   # Separate from `check`: only a new High or Critical advisory fails this job. The release workflow doesn't
   # depend on it. Ignored advisories and their reasons are in src-tauri/deny.toml.

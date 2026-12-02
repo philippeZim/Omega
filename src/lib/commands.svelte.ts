@@ -8,6 +8,7 @@ import { onGlobalChange } from "./windowStorage";
 import { newWindow } from "./windowActions";
 import { candidates, formatKey, normalize } from "./keys";
 import { EDITOR_COMMANDS, type CommandGroup } from "./editorCommands";
+import { openManager } from "./remote/ssh.svelte";
 import { KEYMAPS, type KeymapId } from "./keymaps";
 import { t, type Key } from "./i18n/index.svelte";
 import * as ed from "./editor";
@@ -16,7 +17,8 @@ import { ui } from "./ui.svelte";
 import { checkForUpdates } from "./updater.svelte";
 import { report } from "./report.svelte";
 import { settings, setSize } from "./settings.svelte";
-import { runner, runAction, stopRun, openNewProject } from "./code/runner.svelte";
+import { runner, runAction, stopRun, openNewProject, runSelected, buildSelected } from "./code/runner.svelte";
+import { runConfigs, openRunConfigs, selectRunConfig } from "./code/runConfigs.svelte";
 import { openLanguageMenu } from "./code/langMenu";
 import { refs, stepReference } from "./code/references.svelte";
 import { rename, undoLastRename } from "./code/rename.svelte";
@@ -87,6 +89,7 @@ const APP_COMMANDS: CommandDef[] = [
   // A guest's new file goes into the host's project, so it's shared and saved there (#133).
   { id: "file.new", group: "files", keys: ["Mod-n"], run: () => newFileInSession() },
   { id: "file.openFolder", group: "files", keys: ["Mod-o"], run: openFolder },
+  { id: "remote.open", group: "files", keys: [], run: () => openManager() },
   { id: "window.new", group: "window", keys: ["Mod-Alt-n"], run: () => void newWindow(), inTerminal: true },
   { id: "file.save", group: "files", keys: ["Mod-s"], run: () => save() },
   { id: "file.saveAs", group: "files", keys: ["Mod-Shift-s"], run: () => save(app.activeId, true) },
@@ -153,8 +156,10 @@ const APP_COMMANDS: CommandDef[] = [
 
   { id: "code.language", group: "code", keys: [], run: () => openLanguageMenu(), modes: ["code"] },
   { id: "lsp.undoRename", group: "code", keys: [], run: () => undoLastRename(), when: () => !!rename.last },
-  { id: "run.run", group: "run", keys: ["Shift-F10"], run: () => runAction(runner.project?.run), modes: ["code"] },
-  { id: "run.build", group: "run", keys: ["Mod-F9"], run: () => runAction(runner.project?.build), modes: ["code"] },
+  { id: "run.run", group: "run", keys: ["Shift-F10"], run: () => runSelected(), modes: ["code"] },
+  { id: "run.build", group: "run", keys: ["Mod-F9"], run: () => buildSelected(), modes: ["code"] },
+  { id: "run.configs", group: "run", keys: [], run: () => openRunConfigs(), modes: ["code"], when: () => !!runConfigs.root },
+  { id: "run.currentFile", group: "run", keys: [], run: () => selectRunConfig(""), modes: ["code"], when: () => !!runConfigs.selected },
   { id: "run.test", group: "run", keys: [], run: () => runAction(runner.project?.test), modes: ["code"] },
   { id: "run.stop", group: "run", keys: ["Mod-F2"], run: () => (debugging() ? debug.stopDebugging() : stopRun()), inTerminal: true },
   { id: "debug.start", group: "run", keys: ["Shift-F9"], run: debug.startDebugging, inTerminal: true },
@@ -366,7 +371,7 @@ export function handleGlobalKey(e: KeyboardEvent) {
 
 /** Something that Escape should close first. Read before its own handler has closed it. */
 function popupOpen() {
-  return !!(ui.dialog || ui.menu || ui.help || palette.open || settings.open || report.open || collab.open || findPanel.open || diffState.file || runner.newProject || recording.active);
+  return !!(ui.dialog || ui.menu || ui.help || palette.open || settings.open || report.open || collab.open || findPanel.open || diffState.file || runner.newProject || !!runConfigs.editor || recording.active);
 }
 
 /**

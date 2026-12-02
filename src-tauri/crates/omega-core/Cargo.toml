@@ -1,0 +1,26 @@
+[package]
+name = "omega-core"
+version = "0.2.3"
+description = "Code shared by Omega and omega-agent: file operations and the remote protocol"
+license = "GPL-3.0-or-later"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23.1"
+regex = "1.13.2"
+globset = "0.4.21"
+ignore = "0.4.34"
+flate2 = "1.1.11"
+notify = "8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

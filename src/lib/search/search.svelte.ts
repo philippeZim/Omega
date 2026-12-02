@@ -6,6 +6,7 @@ import * as ed from "../editor";
 import { fsApi, dirname } from "../api";
 import { ui } from "../ui.svelte";
 import { t } from "../i18n/index.svelte";
+import { sshErrorText } from "../fsError";
 import { activeRemote, type RemoteQuery, type RemoteSearch, type ReplaceReport } from "./remote";
 
 export interface Hit {
@@ -68,7 +69,8 @@ listen<{ id: number; files: number; hits: number; truncated: boolean; error: str
   find.files = e.payload.files;
   find.total = e.payload.hits;
   find.truncated = e.payload.truncated;
-  find.error = e.payload.error;
+  // A search on an SSH server fails with "ssh:…" when its connection drops (#314).
+  find.error = e.payload.error?.startsWith("ssh:") ? sshErrorText(e.payload.error) : e.payload.error;
 });
 
 export function persistOptions() {

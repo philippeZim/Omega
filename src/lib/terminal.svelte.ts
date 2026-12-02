@@ -6,9 +6,13 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { openUrl } from "./native";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import "@xterm/xterm/css/xterm.css";
 import { t, i18n } from "./i18n/index.svelte";
 import { hasUnquotable, q, IS_MAC } from "./platform";
+import { serverPaths, sshParts, serverLocalPort, forwardPort, forwardedUrl, connLabel, connById, isSshPath, ensureConnected, onConnected } from "./remote/ssh.svelte";
+import { sshErrorText } from "./fsError";
+import { ui } from "./ui.svelte";
 import { showView, hideView, toggleView } from "./layout.svelte";
 
 /** Set by the command registry: true if the key is an app shortcut that should bypass the shell. */
@@ -89,12 +93,31 @@ interface Instance {
   el: HTMLDivElement;
   spawned: boolean;
   cwd: string | null;
+  /** Where the shell was started (`cwd` or the project folder), to start it again there. */
+  spawnCwd?: string | null;
   pending: string[];
 }
 const instances = new Map<string, Instance>();
 /** PTY id → tab id. */
 const ptyTab = new Map<string, string>();
 const ptyOf = (id: string) => instances.get(id)?.pty ?? id;
+
+/**
+ * Opens a link from a terminal. In a terminal on an SSH server, `localhost` is the server: its
+ * port is forwarded to this computer first (a dev server's "http://localhost:5173", #316).
+ */
+async function openTermLink(id: string, uri: string) {
+  const conn = sshParts(instances.get(id)?.cwd)?.id;
+  const port = conn ? serverLocalPort(uri) : null;
+  if (!conn || !port) return openUrl(uri);
+  try {
+    const local = await forwardPort(conn, port);
+    if (local !== port) ui.toast(t("remote.forwarded", { remote: String(port), server: connLabel(connById(conn), conn), local: String(local) }));
+    await openUrl(forwardedUrl(uri, local));
+  } catch (e) {
+    ui.toast(t("remote.forwardFailed", { error: sshErrorText(e) }), "error");
+  }
+}
 
 /** Keyboard or paste input of a tab: a host terminal gets it via `onInput`, a view takes none. */
 function typeInto(id: string, data: string) {
@@ -132,6 +155,26 @@ listen<{ id: string; code: number | null }>("pty-exit", (e) => {
   if (!inst || !tab || inst.pty !== e.payload.id) return;
   if (inst.task) return finishTask(tab, inst, e.payload.code);
   tab.exited = true;
+  // A shell on an SSH server ends without a code when the connection drops: it starts again
+  // in the same folder once the server is back (#316).
+  const conn = e.payload.code === null && inst.kind === "shell" ? sshParts(inst.spawnCwd)?.id : undefined;
+  if (conn) {
+    inst.term.write(`\r\n\x1b[90m${t("remote.termLost")}\x1b[0m\r\n`);
+    const off = onConnected((c) => {
+      if (c !== conn) return;
+      off();
+      const cur = instances.get(tid!);
+      const container = cur?.el.parentElement;
+      if (!cur || cur !== inst || !container || !terms.tabs.some((x) => x.id === tid)) return;
+      tab.exited = false;
+      cur.spawned = false;
+      // The exit removed the PTY's tab mapping; the new shell's output must find the tab again.
+      ptyTab.set(cur.pty, tid!);
+      cur.term.reset();
+      void attach(tid!, container, cur.spawnCwd ?? null);
+    });
+    return;
+  }
   inst.term.write(`\r\n\x1b[90m${t("code.term.exited")}\x1b[0m\r\n`);
 });
 
@@ -195,6 +238,21 @@ export function setTerminalFontSize(px: number) {
   }
 }
 
+/**
+ * Copy & paste keys of the terminal (#311, #319). Linux: Ctrl+Shift+C / V like other terminals, and
+ * Ctrl+C / V as well, because Omarchy's Super+C / V reach a non-terminal window as Ctrl+C / V. Ctrl+C
+ * only copies a selection, without one it stays SIGINT. macOS: Cmd+C copies; Cmd+V is not handled,
+ * the native paste event reaches xterm by itself (reading the clipboard as well pasted twice).
+ */
+export function clipboardKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">, hasSelection: boolean, mac: boolean): "copy" | "paste" | null {
+  const key = e.key.toLowerCase();
+  if (e.altKey || (key !== "c" && key !== "v")) return null;
+  if (mac) return e.metaKey && !e.ctrlKey && key === "c" && hasSelection ? "copy" : null;
+  if (!e.ctrlKey) return null;
+  if (key === "v") return "paste";
+  return e.shiftKey || hasSelection ? "copy" : null;
+}
+
 /** Shells left over from a previous page load are ended before the first new one starts. */
 const leftoversKilled = invoke("pty_kill_all").catch(() => {});
 
@@ -213,25 +271,25 @@ export function newTerminal(cwd: string | null, kind: TermKind = "shell", title?
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
-  term.loadAddon(new WebLinksAddon((_e, uri) => openUrl(uri)));
-  // Ctrl+Shift+C / V copy & paste like other Linux terminals; Ctrl+C stays SIGINT.
+  term.loadAddon(new WebLinksAddon((_e, uri) => void openTermLink(id, uri)));
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
-    // macOS: Cmd+C / Cmd+V like Terminal.app.
-    if (IS_MAC && e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c" && term.hasSelection()) {
-      navigator.clipboard.writeText(term.getSelection());
+    const action = clipboardKey(e, term.hasSelection(), IS_MAC);
+    if (action === "copy") {
+      const text = term.getSelection();
+      if (!text) return false;
+      writeText(text).catch(() => navigator.clipboard.writeText(text).catch(() => {}));
+      // Ctrl+C copied; the next Ctrl+C without a selection is SIGINT again.
+      if (e.ctrlKey && !e.shiftKey) term.clearSelection();
       return false;
     }
-    if (IS_MAC && e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v") {
-      navigator.clipboard.readText().then((t) => typeInto(id, t));
-      return false;
-    }
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
-      navigator.clipboard.writeText(term.getSelection());
-      return false;
-    }
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "v") {
-      navigator.clipboard.readText().then((t) => typeInto(id, t));
+    if (action === "paste") {
+      // The browser would paste natively as well (twice, or not at all in WebKitGTK).
+      e.preventDefault();
+      readText()
+        .catch(() => navigator.clipboard.readText())
+        .then((t) => { if (t) term.paste(t); })
+        .catch(() => {});
       return false;
     }
     // App shortcuts that are allowed in the terminal (mode switch, terminal toggle, debugger keys …).
@@ -279,7 +337,26 @@ export async function attach(id: string, container: HTMLElement, cwdFallback: st
   if (!inst.spawned) {
     inst.spawned = true;
     await leftoversKilled;
-    await invoke("pty_spawn", { id, cwd: inst.cwd ?? cwdFallback, cols: inst.term.cols, rows: inst.term.rows, kind: inst.kind, shell: inst.shell });
+    const cwd = inst.cwd ?? cwdFallback;
+    inst.spawnCwd = cwd;
+    // A terminal in a folder on an SSH server starts once the server is reachable (#316).
+    if (isSshPath(cwd) && !(await ensureConnected(cwd))) {
+      inst.spawned = false;
+      inst.term.write(`\x1b[2m${t("remote.termWaiting")}\x1b[0m\r\n`);
+      const off = onConnected((conn) => {
+        if (sshParts(cwd)?.id !== conn || inst.spawned || !instances.has(id)) return;
+        off();
+        inst.term.reset();
+        void attach(id, container, cwdFallback);
+      });
+      return;
+    }
+    try {
+      await invoke("pty_spawn", { id, cwd, cols: inst.term.cols, rows: inst.term.rows, kind: inst.kind, shell: inst.shell });
+    } catch (e) {
+      inst.term.write(`\x1b[31m${String(e).startsWith("ssh:") ? sshErrorText(e) : String(e)}\x1b[0m\r\n`);
+      return;
+    }
     for (const p of inst.pending) await invoke("pty_write", { id, data: p });
     inst.pending = [];
   }
@@ -401,7 +478,7 @@ export function runTask(kind: "build" | "run", cmd: string, cwd: string | null, 
   delete inst.el.dataset.guestText;
   inst.term.reset();
   const refused = hasUnquotable(cmd);
-  echo(inst, refused ? `\x1b[31m${t("code.rb.unsafeName")}${RESET}\r\n` : `${DIM}$ ${cmd.replace(/\r?\n/g, " ")}${RESET}\r\n`);
+  echo(inst, refused ? `\x1b[31m${t("code.rb.unsafeName")}${RESET}\r\n` : `${DIM}$ ${serverPaths(cmd).replace(/\r?\n/g, " ")}${RESET}\r\n`);
   // Started for a Code Together guest: the host's panel and terminal tab stay as they are.
   if (!opts.background) {
     terms.active = tab.id;
@@ -422,7 +499,7 @@ export function runTask(kind: "build" | "run", cmd: string, cwd: string | null, 
     .catch((e) => {
       if (inst.pty !== pty) return;
       ptyTab.delete(pty);
-      echo(inst, `\x1b[31m${String(e)}${RESET}\r\n`);
+      echo(inst, `\x1b[31m${String(e).startsWith("ssh:") ? sshErrorText(e) : String(e)}${RESET}\r\n`);
       const tb = terms.tabs.find((x) => x.id === id);
       if (tb) finishTask(tb, inst, 127);
     });

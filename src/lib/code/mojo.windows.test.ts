@@ -14,7 +14,12 @@ vi.mock("@tauri-apps/api/core", async (orig) => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ onCloseRequested: async () => () => {}, listen: async () => () => {}, onFocusChanged: async () => () => {} }) }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ setZoom: async () => {} }) }));
-vi.mock("../platform", async (orig) => ({ ...(await orig<typeof import("../platform")>()), OS: "windows", IS_WIN: true, tmpPath: async (n: string) => `C:/tmp/${n}` }));
+vi.mock("../platform", async (orig) => {
+  const m = await orig<typeof import("../platform")>();
+  // Commands run on Windows here (#314: the run target, not just the OS constant).
+  m.setRunTarget("windows", null);
+  return { ...m, OS: "windows", IS_WIN: true, tmpPath: async (n: string) => `C:/tmp/${n}` };
+});
 vi.mock("../api", async (orig) => ({
   ...(await orig<typeof import("../api")>()),
   fsApi: { exists: async () => false, readFile: async () => "", listDir: async () => [] },

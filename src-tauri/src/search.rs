@@ -1,11 +1,9 @@
 //! Project-wide text search (ripgrep's `ignore` walker + `regex`), streamed to the UI.
 //! A new search cancels the previous one. Respects .gitignore and skips dependency/build dirs.
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use regex::RegexBuilder;
+pub use omega_core::search::*;
+use omega_core::guest::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
@@ -24,102 +22,19 @@ pub fn cancel_window(owner: &str) {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchOptions {
-    query: String,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    /// e.g. "*.py,!test*" (empty = all files)
-    mask: String,
-    /// Restrict to these absolute files (scope "open files"); empty = walk `root`.
-    files: Vec<String>,
-    max_results: usize,
+#[derive(Serialize, Clone)]
+pub(crate) struct Batch {
+    pub id: u64,
+    pub hits: Vec<Hit>,
 }
 
 #[derive(Serialize, Clone)]
-pub struct Hit {
-    file: String,
-    line: usize,
-    /// UTF-16 column offsets of every match on the line (start, end).
-    ranges: Vec<(usize, usize)>,
-    text: String,
-    /// Guest searches: the version of the whole line, as `text` can be cut short.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-}
-
-#[derive(Serialize, Clone)]
-struct Batch {
-    id: u64,
-    hits: Vec<Hit>,
-}
-
-#[derive(Serialize, Clone)]
-struct Done {
-    id: u64,
-    files: usize,
-    hits: usize,
-    truncated: bool,
-    error: Option<String>,
-}
-
-const SKIP_DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".venv", "venv", ".git", ".idea", ".gradle", ".mypy_cache", ".pytest_cache", "dist", "build"];
-
-fn build_mask(mask: &str) -> Result<(Option<GlobSet>, Option<GlobSet>), String> {
-    let (mut inc, mut exc) = (GlobSetBuilder::new(), GlobSetBuilder::new());
-    let (mut has_inc, mut has_exc) = (false, false);
-    for part in mask.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
-        let (neg, pat) = part.strip_prefix('!').map(|p| (true, p)).unwrap_or((false, part));
-        // Bare names match anywhere: "*.py" → "**/*.py"
-        let pat = if pat.contains('/') { pat.to_string() } else { format!("**/{pat}") };
-        let g = Glob::new(&pat).map_err(|e| e.to_string())?;
-        if neg {
-            exc.add(g);
-            has_exc = true;
-        } else {
-            inc.add(g);
-            has_inc = true;
-        }
-    }
-    let b = |b: GlobSetBuilder, has: bool| -> Result<Option<GlobSet>, String> { if has { b.build().map(Some).map_err(|e| e.to_string()) } else { Ok(None) } };
-    Ok((b(inc, has_inc)?, b(exc, has_exc)?))
-}
-
-fn utf16_col(line: &str, byte: usize) -> usize {
-    line[..byte].encode_utf16().count()
-}
-
-fn regex_builder(query: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> RegexBuilder {
-    let pattern = if is_regex { query.to_string() } else { regex::escape(query) };
-    let pattern = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern };
-    let mut b = RegexBuilder::new(&pattern);
-    b.case_insensitive(!case_sensitive);
-    b
-}
-
-fn build_regex(query: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> Result<regex::Regex, regex::Error> {
-    regex_builder(query, case_sensitive, whole_word, is_regex).build()
-}
-
-/// Matches every line of one file. `total` counts matches across files; returns the hits and
-/// whether `max_results` was reached (stops after the line that reached it).
-fn match_text(re: &regex::Regex, file: &str, text: &str, total: &mut usize, max_results: usize) -> (Vec<Hit>, bool) {
-    let mut hits = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let ranges: Vec<(usize, usize)> = re.find_iter(line).filter(|m| m.end() > m.start()).map(|m| (utf16_col(line, m.start()), utf16_col(line, m.end()))).collect();
-        if ranges.is_empty() {
-            continue;
-        }
-        *total += ranges.len();
-        let shown: String = line.chars().take(400).collect();
-        hits.push(Hit { file: file.to_string(), line: n + 1, ranges, text: shown, version: None });
-        if *total >= max_results {
-            return (hits, true);
-        }
-    }
-    (hits, false)
+pub(crate) struct Done {
+    pub id: u64,
+    pub files: usize,
+    pub hits: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
 }
 
 #[tauri::command]
@@ -128,166 +43,36 @@ pub fn search_text(app: AppHandle, window: tauri::WebviewWindow, id: u64, root: 
     let slot = current(&owner);
     // The caller picks the id so it can match events that arrive before this call returns.
     slot.store(id, Ordering::SeqCst);
+    // A folder on an SSH server is searched by its agent (#314).
+    if let Some(r) = crate::remote::of(&root) {
+        crate::remote::procs::search_text(app, owner, id, r, opts, slot);
+        return Ok(id);
+    }
     if opts.query.is_empty() {
         crate::windows::emit(&app, &owner, "search-done", Done { id, files: 0, hits: 0, truncated: false, error: None });
         return Ok(id);
     }
-    let re = match build_regex(&opts.query, opts.case_sensitive, opts.whole_word, opts.regex) {
-        Ok(r) => Arc::new(r),
-        Err(e) => {
-            crate::windows::emit(&app, &owner, "search-done", Done { id, files: 0, hits: 0, truncated: false, error: Some(e.to_string()) });
-            return Ok(id);
-        }
-    };
-    let (inc, exc) = build_mask(&opts.mask)?;
-
     std::thread::spawn(move || {
         let cancelled = || slot.load(Ordering::SeqCst) != id;
-        let Some(paths) = candidates(&root, &opts, &inc, &exc, &cancelled, None) else { return };
-
-        let (mut total, mut files_with_hits, mut truncated) = (0usize, 0usize, false);
-        let mut batch: Vec<Hit> = Vec::new();
-        let mut last_emit = std::time::Instant::now();
-        for path in paths {
-            if cancelled() {
-                return;
-            }
-            let Some(text) = read_text(&path) else { continue };
-            let (hits, t) = match_text(&re, &crate::env::norm(&path), &text, &mut total, opts.max_results);
-            if !hits.is_empty() {
-                files_with_hits += 1;
-            }
-            batch.extend(hits);
-            truncated = t;
-            if batch.len() >= 200 || (last_emit.elapsed().as_millis() > 60 && !batch.is_empty()) {
-                crate::windows::emit(&app, &owner, "search-hits", Batch { id, hits: std::mem::take(&mut batch) });
-                last_emit = std::time::Instant::now();
-            }
-            if truncated {
-                break;
-            }
-        }
-        if !batch.is_empty() {
-            crate::windows::emit(&app, &owner, "search-hits", Batch { id, hits: batch });
-        }
-        crate::windows::emit(&app, &owner, "search-done", Done { id, files: files_with_hits, hits: total, truncated, error: None });
+        let mut emit = |hits: Vec<Hit>| crate::windows::emit(&app, &owner, "search-hits", Batch { id, hits });
+        let Some(sum) = search_streaming(&root, &opts, &cancelled, &mut emit) else { return };
+        crate::windows::emit(&app, &owner, "search-done", Done { id, files: sum.files, hits: sum.hits, truncated: sum.truncated, error: sum.error });
     });
     Ok(id)
 }
 
-/// Where a guest's walk ends early. `hit` tells the guest that the result is incomplete.
-struct WalkLimit {
-    max: usize,
-    deadline: std::time::Instant,
-    hit: std::cell::Cell<bool>,
-}
-
-impl WalkLimit {
-    fn reached(&self, found: usize) -> bool {
-        let over = found >= self.max || std::time::Instant::now() > self.deadline;
-        if over {
-            self.hit.set(true);
-        }
-        over
-    }
-}
-
-/// The files a search looks at: every non-ignored file under `root` (or `opts.files`), filtered by
-/// the mask. `None` if the search was cancelled while walking.
-fn candidates(root: &str, opts: &SearchOptions, inc: &Option<GlobSet>, exc: &Option<GlobSet>, cancelled: &dyn Fn() -> bool, limit: Option<&WalkLimit>) -> Option<Vec<std::path::PathBuf>> {
-    let root_path = std::path::Path::new(root);
-    let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    if opts.files.is_empty() {
-        let walker = ignore::WalkBuilder::new(root)
-            .hidden(true)
-            .git_ignore(true)
-            .git_global(true)
-            .parents(true)
-            .require_git(false)
-            .filter_entry(|e| !(e.file_type().is_some_and(|t| t.is_dir()) && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())))
-            .build();
-        for entry in walker.flatten() {
-            if cancelled() {
-                return None;
-            }
-            if limit.is_some_and(|l| l.reached(paths.len())) {
-                break;
-            }
-            if entry.file_type().is_some_and(|t| t.is_file()) {
-                paths.push(entry.into_path());
-            }
-        }
-    } else {
-        paths = opts.files.iter().map(std::path::PathBuf::from).collect();
-    }
-    paths.retain(|path| {
-        // Globs use "/" (also on Windows).
-        let rel = crate::env::norm(path.strip_prefix(root_path).unwrap_or(path));
-        inc.as_ref().is_none_or(|i| i.is_match(rel.as_str())) && !exc.as_ref().is_some_and(|x| x.is_match(rel.as_str()))
-    });
-    Some(paths)
-}
-
-const MAX_TEXT: u64 = 8 * 1024 * 1024;
-
-/// Opens a regular file for reading. Anything else (FIFO, device, folder) is refused without
-/// blocking on it, also if the path is swapped for one between the check and the open.
-fn open_regular(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_file().then_some((file, meta))
-}
-
-/// At most `MAX_TEXT` bytes of an open file; `None` if it holds more.
-fn read_bounded(file: &mut std::fs::File, size: u64) -> Option<Vec<u8>> {
-    if size > MAX_TEXT {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(MAX_TEXT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_TEXT).then_some(bytes)
-}
-
-/// The file's text, or `None` for unreadable, binary, huge or non-UTF-8 files (never searched).
-fn read_text(path: &std::path::Path) -> Option<String> {
-    let (mut file, meta) = open_regular(path)?;
-    let bytes = read_bounded(&mut file, meta.len())?;
-    if bytes[..bytes.len().min(8000)].contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-/// Every file in the search scope with at least one match, without a result cap (Replace All
-/// when the hit list was truncated).
-fn matching_files(root: &str, opts: &SearchOptions) -> Result<Vec<String>, String> {
-    if opts.query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let re = build_regex(&opts.query, opts.case_sensitive, opts.whole_word, opts.regex).map_err(|e| e.to_string())?;
-    let (inc, exc) = build_mask(&opts.mask)?;
-    let paths = candidates(root, opts, &inc, &exc, &|| false, None).unwrap_or_default();
-    Ok(paths.iter().filter(|p| read_text(p).is_some_and(|t| re.find_iter(&t).any(|m| m.end() > m.start()))).map(|p| crate::env::norm(p)).collect())
-}
-
 #[tauri::command]
 pub async fn search_files(root: String, opts: SearchOptions) -> Result<Vec<String>, String> {
+    if let Some(r) = crate::remote::of(&root) {
+        return crate::remote::procs::search_files(r, opts).await;
+    }
     tauri::async_runtime::spawn_blocking(move || matching_files(&root, &opts)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn search_cancel(window: tauri::WebviewWindow) {
     current(window.label()).store(0, Ordering::SeqCst);
+    crate::remote::procs::cancel_search(window.label());
 }
 
 // ------------------------------------------------------------------ Code Together guests
@@ -295,21 +80,9 @@ pub fn search_cancel(window: tauri::WebviewWindow) {
 // One-shot searches for a guest, run on the host. They don't touch `CURRENT`, so a guest never
 // cancels the host's own search, and everything they return is relative to the project.
 
-const GUEST_MAX_HITS: usize = 5000;
-const GUEST_MAX_FILES: usize = 5000;
-const GUEST_MAX_LISTED: usize = 50_000;
-/// Text of all hits together, well below the RPC limit.
-const GUEST_MAX_BYTES: usize = 8 * 1024 * 1024;
-const GUEST_MAX_FILE: usize = 8 * 1024 * 1024;
-const GUEST_MAX_RANGES: usize = 100;
-const GUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-/// A guest's pattern compiles into at most this much, so it can't take the host's memory.
-const GUEST_REGEX_LIMIT: usize = 1024 * 1024;
 const GUEST_MAX_EDITS: usize = 200_000;
 /// New text per file: it travels to every guest as one update.
 const GUEST_MAX_INSERT: usize = 8 * 1024 * 1024;
-/// Files a guest's walk looks at.
-const GUEST_MAX_CANDIDATES: usize = 200_000;
 
 static GUEST_RUNS: std::sync::LazyLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> = std::sync::LazyLock::new(Default::default);
 
@@ -347,155 +120,19 @@ pub fn guest_search_cancel(app: AppHandle, window: tauri::WebviewWindow, token: 
     if !crate::collab::can_cancel(&app, &window) {
         return;
     }
+    crate::remote::guest_cancel(token);
     guest_flag(token).store(true, Ordering::SeqCst);
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GuestQuery {
-    query: String,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    mask: String,
-    /// Relative folder to search in ("" = the project).
-    #[serde(default)]
-    folder: String,
-    /// Relative files (scope "open files"); empty = walk the folder.
-    #[serde(default)]
-    files: Vec<String>,
-    #[serde(default)]
-    max_results: usize,
-    /// Relative path -> live text of files open in the session, which may be ahead of the disk.
-    #[serde(default)]
-    overlay: HashMap<String, String>,
-    /// Open files whose live text didn't fit `overlay`: skipped, as the disk may be behind them.
-    #[serde(default)]
-    omit: HashSet<String>,
-}
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GuestHits {
-    hits: Vec<Hit>,
-    files: usize,
-    total: usize,
-    truncated: bool,
-    /// Relative path -> version of the text the hits came from.
-    versions: HashMap<String, String>,
-}
 
-#[derive(Serialize)]
-pub struct GuestFiles {
-    files: Vec<String>,
-    truncated: bool,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    versions: HashMap<String, String>,
-}
 
-/// Identifies a text across machines (FNV-1a and length), so a Replace can tell that it still works
-/// on what the guest saw. Not a defence against a crafted text: a guest with `edit` can write anyway.
-fn text_version(text: &str) -> String {
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
-    format!("{:x}-{hash:016x}", text.len())
-}
 
-fn guest_regex(q: &GuestQuery) -> Result<regex::Regex, String> {
-    regex_builder(&q.query, q.case_sensitive, q.whole_word, q.regex).size_limit(GUEST_REGEX_LIMIT).dfa_size_limit(GUEST_REGEX_LIMIT).build().map_err(|_| "bad_pattern".to_string())
-}
 
-fn guest_ok(root: &str, path: &Path) -> bool {
-    crate::collab::guest_path_ok(Path::new(root), Path::new(&crate::env::norm(path)))
-}
 
-/// The files of a guest's search, each with its relative path. Only what the guest may read.
-fn guest_candidates(root: &str, q: &GuestQuery, run: &GuestRun, started: std::time::Instant) -> Result<(Vec<(String, PathBuf)>, bool), String> {
-    let base = Path::new(root);
-    let (inc, exc) = build_mask(&q.mask).map_err(|_| "bad_pattern".to_string())?;
-    let folder = if q.folder.is_empty() { base.to_path_buf() } else { base.join(&q.folder) };
-    if !guest_ok(root, &folder) {
-        return Err("unavailable".into());
-    }
-    let files: Vec<String> = q.files.iter().map(|f| crate::env::norm(base.join(f))).collect();
-    let opts = SearchOptions { query: String::new(), case_sensitive: false, whole_word: false, regex: false, mask: String::new(), files, max_results: 0 };
-    let limit = WalkLimit { max: GUEST_MAX_CANDIDATES, deadline: started + GUEST_DEADLINE, hit: Default::default() };
-    let paths = candidates(&crate::env::norm(&folder), &opts, &inc, &exc, &|| run.stopped(), Some(&limit)).ok_or("cancelled")?;
-    Ok((paths.into_iter().filter_map(|p| Some((crate::env::norm(p.strip_prefix(base).ok()?), p))).collect(), limit.hit.get()))
-}
 
-/// The text a guest's search sees: the live copy of an open file, else the disk. The check sits
-/// right before the read, so a file swapped for a symlink during the walk isn't followed.
-fn guest_text(root: &str, q: &GuestQuery, rel: &str, path: &Path) -> Option<String> {
-    if q.omit.contains(rel) || !guest_ok(root, path) {
-        return None;
-    }
-    match q.overlay.get(rel) {
-        Some(live) => (live.len() <= GUEST_MAX_FILE).then(|| live.clone()),
-        None => read_text(path),
-    }
-}
 
-fn run_guest_search(root: &str, q: &GuestQuery, run: &GuestRun) -> Result<GuestHits, String> {
-    let re = guest_regex(q)?;
-    let max = q.max_results.clamp(1, GUEST_MAX_HITS);
-    let started = std::time::Instant::now();
-    let (mut out, mut total, mut files, mut bytes) = (Vec::new(), 0usize, 0usize, 0usize);
-    let mut versions = HashMap::new();
-    let (paths, mut truncated) = guest_candidates(root, q, run, started)?;
-    for (rel, path) in paths {
-        if run.stopped() {
-            return Err("cancelled".into());
-        }
-        if started.elapsed() > GUEST_DEADLINE {
-            truncated = true;
-            break;
-        }
-        let Some(text) = guest_text(root, q, &rel, &path) else { continue };
-        let (mut hits, capped) = match_text(&re, &rel, &text, &mut total, max);
-        if !hits.is_empty() {
-            files += 1;
-            versions.insert(rel.clone(), text_version(&text));
-            let lines: Vec<&str> = text.lines().collect();
-            for hit in &mut hits {
-                hit.version = lines.get(hit.line - 1).map(|l| text_version(l));
-            }
-        }
-        for hit in &mut hits {
-            hit.ranges.truncate(GUEST_MAX_RANGES);
-            bytes += hit.text.len() + rel.len();
-        }
-        out.append(&mut hits);
-        if capped || bytes > GUEST_MAX_BYTES {
-            truncated = true;
-            break;
-        }
-    }
-    Ok(GuestHits { hits: out, files, total, truncated, versions })
-}
 
-/// Every file with a match (Replace All), up to `GUEST_MAX_FILES`. Lines, like the search itself.
-fn run_guest_matching(root: &str, q: &GuestQuery, run: &GuestRun) -> Result<GuestFiles, String> {
-    let re = guest_regex(q)?;
-    let started = std::time::Instant::now();
-    let mut files = Vec::new();
-    let mut versions = HashMap::new();
-    let (paths, mut truncated) = guest_candidates(root, q, run, started)?;
-    for (rel, path) in paths {
-        if run.stopped() {
-            return Err("cancelled".into());
-        }
-        if files.len() >= GUEST_MAX_FILES || started.elapsed() > GUEST_DEADLINE {
-            truncated = true;
-            break;
-        }
-        let Some(text) = guest_text(root, q, &rel, &path) else { continue };
-        if text.lines().any(|l| re.find_iter(l).any(|m| m.end() > m.start())) {
-            versions.insert(rel.clone(), text_version(&text));
-            files.push(rel);
-        }
-    }
-    Ok(GuestFiles { files, truncated, versions })
-}
 
 /// Blocking work of a guest's call, on its own thread with its cancel flag.
 async fn guest_blocking<T: Send + 'static>(token: u64, f: impl FnOnce(&GuestRun) -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -505,119 +142,59 @@ async fn guest_blocking<T: Send + 'static>(token: u64, f: impl FnOnce(&GuestRun)
 #[tauri::command]
 pub async fn guest_search_text(app: AppHandle, window: tauri::WebviewWindow, token: u64, root: String, query: GuestQuery) -> Result<GuestHits, String> {
     crate::collab::guard(&app, &window, Some(&root))?;
-    guest_blocking(token, move |run| run_guest_search(&root, &query, run)).await
+    if let Some(r) = crate::remote::of(&root) {
+        return crate::remote::guest_call(&r, token, omega_core::proto::Op::GuestSearch { token, root: r.path.clone(), query }).await;
+    }
+    guest_blocking(token, move |run| run_guest_search(&root, &query, &|| run.stopped())).await
 }
 
 #[tauri::command]
 pub async fn guest_search_matching(app: AppHandle, window: tauri::WebviewWindow, token: u64, root: String, query: GuestQuery) -> Result<GuestFiles, String> {
     crate::collab::guard(&app, &window, Some(&root))?;
-    guest_blocking(token, move |run| run_guest_matching(&root, &query, run)).await
+    if let Some(r) = crate::remote::of(&root) {
+        return crate::remote::guest_call(&r, token, omega_core::proto::Op::GuestMatching { token, root: r.path.clone(), query }).await;
+    }
+    guest_blocking(token, move |run| run_guest_matching(&root, &query, &|| run.stopped())).await
 }
 
-/// The project's files by the rules of the host's own list, without what a guest may not see.
-fn run_guest_list(root: &str, run: &GuestRun) -> Result<GuestFiles, String> {
-    let deadline = std::time::Instant::now() + GUEST_DEADLINE;
-    let (files, truncated) = crate::fs::collect_guest_files(root, GUEST_MAX_LISTED, &|p| guest_ok(root, p), &|| run.stopped(), deadline).ok_or("cancelled")?;
-    let base = Path::new(root);
-    Ok(GuestFiles { files: files.into_iter().filter(|f| guest_ok(root, &base.join(f))).collect(), truncated, versions: HashMap::new() })
-}
 
 #[tauri::command]
 pub async fn guest_list_files(app: AppHandle, window: tauri::WebviewWindow, token: u64, root: String) -> Result<GuestFiles, String> {
     crate::collab::guard(&app, &window, Some(&root))?;
-    guest_blocking(token, move |run| run_guest_list(&root, run)).await
+    if let Some(r) = crate::remote::of(&root) {
+        return crate::remote::guest_call(&r, token, omega_core::proto::Op::GuestList { token, root: r.path.clone() }).await;
+    }
+    guest_blocking(token, move |run| run_guest_list(&root, &|| run.stopped())).await
 }
 
-/// A file a guest names, for preview or Replace. Like `doc.open`, naming a file may reach hidden and
-/// ignored ones, which only the walk leaves out; `.git` and escapes stay refused. `None` also for what
-/// search skips (binary, huge, not UTF-8).
-fn read_guest_file(root: &str, rel: &str) -> Option<String> {
-    let path = Path::new(root).join(rel);
-    if guest_ok(root, &path) { read_text(&path) } else { None }
-}
 
 #[tauri::command]
 pub async fn guest_read_text(app: AppHandle, window: tauri::WebviewWindow, root: String, rel: String) -> Result<Option<String>, String> {
     crate::collab::guard(&app, &window, Some(&root))?;
+    if let Some(r) = crate::remote::of(&root) {
+        return r.call(omega_core::proto::Op::GuestReadText { root: r.path.clone(), rel }).await;
+    }
     tauri::async_runtime::spawn_blocking(move || Ok(read_guest_file(&root, &rel))).await.map_err(|e| e.to_string())?
 }
 
-/// Whether a guest's change may reach this file. A second hard link may alias a file outside the
-/// project, which no path check can see. A missing file is fine: only its open copy is left.
-fn check_guest_write(root: &str, rel: &str) -> Result<(), String> {
-    let path = Path::new(root).join(rel);
-    if !guest_ok(root, &path) {
-        return Err("unavailable".into());
-    }
-    match std::fs::metadata(&path) {
-        Err(_) => Ok(()),
-        Ok(meta) if !meta.is_file() => Err("unreadable".into()),
-        Ok(meta) => check_links(&meta),
-    }
-}
 
-fn check_links(_meta: &std::fs::Metadata) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if _meta.nlink() > 1 {
-            return Err("hardlinked".into());
-        }
-    }
-    Ok(())
-}
 
 #[tauri::command]
 pub async fn guest_write_check(app: AppHandle, window: tauri::WebviewWindow, root: String, rel: String) -> Result<(), String> {
     crate::collab::guard(&app, &window, Some(&root))?;
+    if let Some(r) = crate::remote::of(&root) {
+        return r.call(omega_core::proto::Op::GuestWriteCheck { root: r.path.clone(), rel }).await;
+    }
     tauri::async_runtime::spawn_blocking(move || check_guest_write(&root, &rel)).await.map_err(|e| e.to_string())?
 }
 
-/// Writes a guest's Replace into a file nobody has open, if it still holds the `expected` version.
-/// In place through one handle: the inode keeps its mode, owner and links, a symlink keeps pointing
-/// at it, and the check and the write are about the same file. A writer outside Omega can still
-/// slip in between them; only it could prevent that.
-fn write_guest_file(root: &str, rel: &str, expected: &str, content: &str) -> Result<(), String> {
-    let path = Path::new(root).join(rel);
-    if !guest_ok(root, &path) {
-        return Err("unavailable".into());
-    }
-    let real = path.canonicalize().map_err(|_| "unavailable")?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&real).map_err(|_| "unavailable")?;
-    let meta = file.metadata().map_err(|_| "unavailable")?;
-    if !meta.is_file() {
-        return Err("unreadable".into());
-    }
-    check_links(&meta)?;
-    // A folder on the way may have been swapped while this was opened.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let now = std::fs::metadata(&path).map_err(|_| "unavailable")?;
-        if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) || !guest_ok(root, &path) {
-            return Err("unavailable".into());
-        }
-    }
-    let bytes = read_bounded(&mut file, meta.len()).ok_or("too_large")?;
-    if std::str::from_utf8(&bytes).map(text_version).ok().as_deref() != Some(expected) {
-        return Err("changed".into());
-    }
-    file.seek(std::io::SeekFrom::Start(0)).map_err(|_| "write_failed")?;
-    file.write_all(content.as_bytes()).map_err(|_| "write_failed")?;
-    file.set_len(content.len() as u64).map_err(|_| "write_failed")?;
-    Ok(())
-}
 
 #[tauri::command]
 pub async fn guest_write_text(app: AppHandle, window: tauri::WebviewWindow, root: String, rel: String, expected: String, content: String) -> Result<(), String> {
     crate::collab::guard(&app, &window, Some(&root))?;
+    if let Some(r) = crate::remote::of(&root) {
+        return r.call(omega_core::proto::Op::GuestWriteText { root: r.path.clone(), rel, expected, content }).await;
+    }
     tauri::async_runtime::spawn_blocking(move || write_guest_file(&root, &rel, &expected, &content)).await.map_err(|e| e.to_string())?
 }
 
@@ -756,6 +333,7 @@ pub async fn guest_replace_plan(text: String, replace: GuestReplace) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn run(query: &str, case_sensitive: bool, whole_word: bool, is_regex: bool, text: &str) -> Vec<Hit> {
         let re = build_regex(query, case_sensitive, whole_word, is_regex).unwrap();
@@ -810,7 +388,7 @@ mod tests {
     fn guest_search_stays_in_the_project_and_out_of_git() {
         let (_d, _o, root) = guest_project();
         let run = GuestRun::new(9001);
-        let r = run_guest_search(&root, &guest_query("needle"), &run).unwrap();
+        let r = run_guest_search(&root, &guest_query("needle"), &|| run.stopped()).unwrap();
         let files: Vec<&str> = r.hits.iter().map(|h| h.file.as_str()).collect();
         assert_eq!(files, ["src/a.txt"]);
         assert!(!r.truncated);
@@ -823,7 +401,7 @@ mod tests {
         let run = GuestRun::new(9002);
         let mut q = guest_query("needle");
         q.files = vec!["leak.txt".into(), "cfg".into(), ".git/config".into(), "ext/secret.txt".into(), "src/a.txt".into()];
-        let r = run_guest_search(&root, &q, &run).unwrap();
+        let r = run_guest_search(&root, &q, &|| run.stopped()).unwrap();
         assert_eq!(r.hits.iter().map(|h| h.file.as_str()).collect::<Vec<_>>(), ["src/a.txt"]);
     }
 
@@ -832,7 +410,7 @@ mod tests {
     fn guest_list_has_no_git_and_no_escaping_links() {
         let (_d, _o, root) = guest_project();
         let run = GuestRun::new(9003);
-        let l = run_guest_list(&root, &run).unwrap();
+        let l = run_guest_list(&root, &|| run.stopped()).unwrap();
         assert_eq!(l.files, ["inner.txt", "src/a.txt"]);
         assert!(!l.truncated);
     }
@@ -844,7 +422,7 @@ mod tests {
         let run = GuestRun::new(9004);
         let mut q = guest_query("needle");
         q.max_results = 10;
-        let r = run_guest_search(&root, &q, &run).unwrap();
+        let r = run_guest_search(&root, &q, &|| run.stopped()).unwrap();
         assert!(r.truncated);
         assert!(r.hits.len() <= 10);
     }
@@ -855,7 +433,7 @@ mod tests {
         let run = GuestRun::new(9005);
         let mut q = guest_query("unsaved");
         q.overlay.insert("src/a.txt".into(), "first\nunsaved text\n".into());
-        let r = run_guest_search(&root, &q, &run).unwrap();
+        let r = run_guest_search(&root, &q, &|| run.stopped()).unwrap();
         assert_eq!((r.hits[0].file.as_str(), r.hits[0].line), ("src/a.txt", 2));
     }
 
@@ -864,7 +442,7 @@ mod tests {
         let (_d, _o, root) = guest_project();
         let run = GuestRun::new(9006);
         guest_flag(9006).store(true, Ordering::SeqCst);
-        assert_eq!(run_guest_search(&root, &guest_query("needle"), &run).err().as_deref(), Some("cancelled"));
+        assert_eq!(run_guest_search(&root, &guest_query("needle"), &|| run.stopped()).err().as_deref(), Some("cancelled"));
     }
 
     #[test]
@@ -948,7 +526,7 @@ mod tests {
         std::fs::write(d.path().join("ignored.txt"), "needle ignored\n").unwrap();
         std::fs::write(d.path().join(".env"), "needle=hidden\n").unwrap();
         let run = GuestRun::new(9007);
-        let found = run_guest_search(&root, &guest_query("needle"), &run).unwrap();
+        let found = run_guest_search(&root, &guest_query("needle"), &|| run.stopped()).unwrap();
         assert_eq!(found.hits.iter().map(|h| h.file.as_str()).collect::<Vec<_>>(), ["src/a.txt"]);
         assert!(read_guest_file(&root, ".env").is_some());
         assert!(read_guest_file(&root, "ignored.txt").is_some());
@@ -986,7 +564,7 @@ mod tests {
         let long = format!("needle{}", "x".repeat(500));
         std::fs::write(d.path().join("src/a.txt"), format!("{long}\n")).unwrap();
         let run = GuestRun::new(9008);
-        let r = run_guest_search(&root, &guest_query("needle"), &run).unwrap();
+        let r = run_guest_search(&root, &guest_query("needle"), &|| run.stopped()).unwrap();
         assert_eq!(r.hits[0].version.as_deref(), Some(text_version(&long).as_str()));
         assert_eq!(r.versions["src/a.txt"], text_version(&format!("{long}\n")));
     }

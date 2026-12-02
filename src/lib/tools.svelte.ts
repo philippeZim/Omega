@@ -9,7 +9,7 @@ import { pathChanged } from "./terminal.svelte";
 import { listen } from "./windowEvents";
 import { ui } from "./ui.svelte";
 import { t } from "./i18n/index.svelte";
-import { OS } from "./platform";
+import { runTarget, runIsRemote } from "./platform";
 
 export type ToolId = "uv" | "tectonic" | "node" | "pnpm" | "cmake" | "ninja" | "clangd" | "jdk" | "gradle" | "rust" | "git" | "cc" | "scala" | "sbt" | "ocaml" | "mojo" | "go";
 
@@ -21,7 +21,8 @@ interface ToolInfo {
   mb: number;
 }
 
-const CC_CMDS = OS === "windows" ? ["clang", "gcc", "cl"] : OS === "macos" ? ["clang", "cc"] : ["gcc", "cc", "clang"];
+/** C compilers where commands run (this computer or the project's SSH server). */
+const ccCmds = () => (runTarget.os === "windows" ? ["clang", "gcc", "cl"] : runTarget.os === "macos" ? ["clang", "cc"] : ["gcc", "cc", "clang"]);
 
 export const TOOLS: Record<ToolId, ToolInfo> = {
   uv: { label: "uv (Python)", cmds: ["uv"], mb: 20 },
@@ -43,10 +44,14 @@ export const TOOLS: Record<ToolId, ToolInfo> = {
   cc: {
     // A getter so the label follows the UI language (#63).
     get label() {
-      return OS === "windows" ? t("tools.ccWindows") : OS === "macos" ? "Xcode Command Line Tools" : t("tools.cc");
+      return runTarget.os === "windows" ? t("tools.ccWindows") : runTarget.os === "macos" ? "Xcode Command Line Tools" : t("tools.cc");
     },
-    cmds: CC_CMDS,
-    mb: OS === "windows" ? 170 : 0,
+    get cmds() {
+      return ccCmds();
+    },
+    get mb() {
+      return runTarget.os === "windows" ? 170 : 0;
+    },
   },
 };
 
@@ -68,16 +73,33 @@ export async function hasTool(id: ToolId): Promise<boolean> {
 }
 
 let installable: Promise<string[]> | null = null;
-const canInstall = async (id: ToolId) => (await (installable ??= invoke<string[]>("tool_installable"))).includes(id);
+// Omega installs tools for this computer only; on an SSH server they're installed by hand (#314).
+const canInstall = async (id: ToolId) => !runIsRemote() && (await (installable ??= invoke<string[]>("tool_installable"))).includes(id);
 
 /** How to get a tool by hand when Omega can't install it (Linux system compilers). */
 function manualHint(id: ToolId): string {
-  if (id === "ocaml" && OS === "windows") return t("tools.ocamlWindows");
-  if (id === "mojo") return t(OS === "windows" ? "tools.mojoWindows" : "tools.mojoUnsupported");
-  if (id === "cc" || id === "git")
-    return "sudo apt install build-essential git   # Debian/Ubuntu\nsudo dnf install gcc gcc-c++ git          # Fedora\nsudo pacman -S base-devel git             # Arch";
+  if (runIsRemote()) return SERVER_HINTS[id] ?? (id === "cc" || id === "git" ? LINUX_PACKAGES : "");
+  if (id === "ocaml" && runTarget.os === "windows") return t("tools.ocamlWindows");
+  if (id === "mojo") return t(runTarget.os === "windows" ? "tools.mojoWindows" : "tools.mojoUnsupported");
+  if (id === "cc" || id === "git") return LINUX_PACKAGES;
   return "";
 }
+
+const LINUX_PACKAGES = "sudo apt install build-essential git   # Debian/Ubuntu\nsudo dnf install gcc gcc-c++ git          # Fedora\nsudo pacman -S base-devel git             # Arch";
+
+/** The publishers' own installers, to run in a terminal on the server. */
+const SERVER_HINTS: Partial<Record<ToolId, string>> = {
+  uv: "curl -LsSf https://astral.sh/uv/install.sh | sh",
+  rust: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+  node: "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash && nvm install --lts",
+  pnpm: "curl -fsSL https://get.pnpm.io/install.sh | sh -",
+  go: "https://go.dev/doc/install",
+  jdk: "sudo apt install openjdk-25-jdk   # Debian/Ubuntu",
+  cmake: "sudo apt install cmake ninja-build   # Debian/Ubuntu",
+  ninja: "sudo apt install ninja-build   # Debian/Ubuntu",
+  clangd: "sudo apt install clangd   # Debian/Ubuntu",
+  tectonic: "curl --proto '=https' --tlsv1.2 -fsSL https://drop-sh.fullyjustified.net | sh",
+};
 
 /** Why Omega can't install Mojo on this system, empty if it can. */
 export async function mojoInstallHint(): Promise<string> {
@@ -141,7 +163,8 @@ export async function ensureTools(ids: ToolId[], purpose: string): Promise<boole
   if (manual.length) {
     const names = manual.map((id) => TOOLS[id].label).join(", ");
     const hint = manual.map(manualHint).filter(Boolean)[0] ?? "";
-    await ui.confirm(t("tools.manualTitle"), t("tools.manualMsg", { names, purpose }) + (hint ? `\n\n${hint}` : ""), t("common.ok"));
+    const msg = runIsRemote() ? t("remote.toolsMissing", { names, purpose, server: runTarget.name }) : t("tools.manualMsg", { names, purpose });
+    await ui.confirm(t("tools.manualTitle"), msg + (hint ? `\n\n${hint}` : ""), t("common.ok"));
     return false;
   }
   const mb = auto.reduce((n, id) => n + TOOLS[id].mb, 0);

@@ -11,10 +11,12 @@ import { moveImagePermissions } from "./markdown/remoteImages.svelte";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as latexCtl from "./latex/controller.svelte";
 import { setLspHooks } from "./code/lspExtension";
-import { closeLspDoc, notifyFilesChanged, saveLspDoc } from "./code/lsp.svelte";
+import { closeLspDoc, notifyFilesChanged, saveLspDoc, watchedFilesChanged } from "./code/lsp.svelte";
 import { renameHooks } from "./code/rename.svelte";
 import { t } from "./i18n/index.svelte";
 import { onFilesChanged, watchRoot } from "./fsWatch.svelte";
+import { connect, connById, connLabel, isSshPath, onConnected, onLost, reconnectLater, rememberFolder, ssh, sshParts } from "./remote/ssh.svelte";
+import { setRunTarget, type OS } from "./platform";
 import { detectEol, fromDisk, toDisk, type Eol } from "./eol";
 import { findHeadingLine } from "./headingAnchor";
 import { blockedAsGuest, guestGuard } from "./collab/guard";
@@ -62,6 +64,8 @@ renameHooks.openDoc = (path) => {
   return tab.headOf || !ed.hasDoc(tab.id) ? "readonly" : tab.id;
 };
 renameHooks.filesChanged = notifyFilesChanged;
+// Changes from outside Omega (terminal, git, other programs) reach the language servers too (#318).
+onFilesChanged((files, dirs) => void watchedFilesChanged(files, dirs));
 
 setLinkHandler(async (href, fromPath) => {
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return openUrl(href).catch((e) => ui.toast(String(e), "error"));
@@ -207,6 +211,9 @@ export const recoveryHooks = {
 /** Resolves "." and ".." segments of an absolute path ("/p/../x" → "/x"). */
 export function resolveDots(path: string): string {
   if (!/(^|\/)\.\.?(\/|$)/.test(path)) return path;
+  // An SSH remote path resolves below its connection (#312).
+  const ssh = /^ssh:\/\/[A-Za-z0-9_-]+/.exec(path)?.[0];
+  if (ssh) return ssh + resolveDots(path.slice(ssh.length).replace(/^\/?([A-Za-z]:)/, "$1") || "/").replace(/^(?=[A-Za-z]:)/, "/");
   const out: string[] = [];
   for (const seg of path.split("/")) {
     if (seg === ".") continue;
@@ -1265,8 +1272,46 @@ export function setRoot(dir: string | null) {
   else localStorage.removeItem("root");
   app.treeVersion++;
   watchRoot(dir);
+  syncRunTarget();
+  if (isSshPath(dir)) {
+    rememberFolder(dir!);
+    connectRoot();
+  }
+}
+
+/** Build, Run and debug commands follow the project: on its SSH server, or here (#314). */
+function syncRunTarget() {
+  const parts = isSshPath(app.root) ? sshParts(app.root) : null;
+  if (!parts) return setRunTarget(null, null);
+  const info = ssh.info[parts.id];
+  if (!info) return;
+  const tmp = joinPath(info.home, ".omega-server/tmp");
+  setRunTarget(info.os as OS, tmp, connLabel(connById(parts.id), parts.id));
+  fsApi.createDir(tmp).catch(() => {});
 }
 watchRoot(app.root);
+
+/** A folder on an SSH server needs its connection: connect (asking for a password if needed). */
+function connectRoot() {
+  const parts = isSshPath(app.root) ? sshParts(app.root) : null;
+  if (parts) connect(parts.id).then(syncRunTarget, () => {});
+}
+connectRoot();
+
+// A lost connection of the open project comes back by itself, as long as the project stays open.
+onLost((id) => {
+  const wanted = () => isSshPath(app.root) && sshParts(app.root)?.id === id;
+  if (wanted()) reconnectLater(id, wanted);
+});
+
+// Once the server is reachable (again), list and watch the open remote folder.
+onConnected((id) => {
+  if (isSshPath(app.root) && sshParts(app.root)?.id === id) {
+    watchRoot(app.root);
+    syncRunTarget();
+    app.treeVersion++;
+  }
+});
 
 /** Called after a rename/delete in the explorer so open tabs follow the file. */
 export function pathMoved(from: string, to: string | null) {

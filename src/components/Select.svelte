@@ -16,11 +16,28 @@
   let pos = $state({ x: 0, y: 0, w: 0, up: false });
   const current = $derived(options.find((o) => o.value === value));
 
+  /**
+   * The box a `position: fixed` menu is placed in: the window, unless an ancestor with a filter,
+   * backdrop-filter or transform (a glass dialog) becomes the containing block.
+   */
+  function fixedOrigin(): { x: number; y: number } {
+    for (let el = trigger.parentElement; el; el = el.parentElement) {
+      const cs = getComputedStyle(el);
+      const backdrop = cs.backdropFilter || (cs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || "none";
+      if (cs.transform !== "none" || cs.filter !== "none" || backdrop !== "none") {
+        const b = el.getBoundingClientRect();
+        return { x: b.left, y: b.top };
+      }
+    }
+    return { x: 0, y: 0 };
+  }
+
   function show() {
     const r = trigger.getBoundingClientRect();
     const h = options.length * 32 + 12;
     const up = r.bottom + 6 + h > window.innerHeight && r.top - 6 - h > 0;
-    pos = { x: r.left, y: up ? r.top - 6 - h : r.bottom + 6, w: r.width, up };
+    const o = fixedOrigin();
+    pos = { x: r.left - o.x, y: (up ? r.top - 6 - h : r.bottom + 6) - o.y, w: r.width, up };
     hover = Math.max(0, options.findIndex((o) => o.value === value));
     open = true;
   }

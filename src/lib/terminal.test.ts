@@ -20,7 +20,12 @@ vi.mock("@xterm/xterm", () => ({
       x.terms.push(this);
     }
     loadAddon() {}
-    attachCustomKeyEventHandler() {}
+    keyHandler: ((e: any) => boolean) | null = null;
+    attachCustomKeyEventHandler(h: (e: any) => boolean) { this.keyHandler = h; }
+    selection = "";
+    pasted: string[] = [];
+    paste(t: string) { this.pasted.push(t); }
+    clearSelection() { this.selection = ""; }
     onData(cb: (d: string) => void) { this.dataCb = cb; }
     onResize() {}
     resize(c: number, r: number) { this.cols = c; this.rows = r; }
@@ -30,14 +35,16 @@ vi.mock("@xterm/xterm", () => ({
     reset() { this.written = []; }
     focus() {}
     dispose() {}
-    hasSelection() { return false; }
-    getSelection() { return ""; }
+    hasSelection() { return this.selection !== ""; }
+    getSelection() { return this.selection; }
   },
 }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
+const clip = vi.hoisted(() => ({ text: "", readText: async () => clip.text, writeText: async (t: string) => { clip.text = t; } }));
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ readText: () => clip.readText(), writeText: (t: string) => clip.writeText(t) }));
 vi.mock("./layout.svelte", () => ({ showView: vi.fn(), hideView: vi.fn(), toggleView: vi.fn() }));
 
 // ---------------------------------------------------------------- IPC
@@ -474,5 +481,75 @@ describe("shell terminals", () => {
     expect(calls.some(([c]) => c === "pty_write")).toBe(false);
     await T.attach(id, document.createElement("div"));
     expect(spawns()).toEqual([]);
+  });
+});
+
+describe("clipboardKey (#319)", () => {
+  const k = (key: string, mods: Partial<Record<"ctrlKey" | "shiftKey" | "altKey" | "metaKey", boolean>> = {}) =>
+    ({ key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
+
+  test("Linux: Ctrl+Shift+C/V copy and paste", () => {
+    expect(T.clipboardKey(k("C", { ctrlKey: true, shiftKey: true }), false, false)).toBe("copy");
+    expect(T.clipboardKey(k("V", { ctrlKey: true, shiftKey: true }), false, false)).toBe("paste");
+  });
+
+  test("Linux: Ctrl+C copies only a selection, else stays SIGINT; Ctrl+V pastes (Omarchy Super+C/V)", () => {
+    expect(T.clipboardKey(k("c", { ctrlKey: true }), true, false)).toBe("copy");
+    expect(T.clipboardKey(k("c", { ctrlKey: true }), false, false)).toBeNull();
+    expect(T.clipboardKey(k("v", { ctrlKey: true }), false, false)).toBe("paste");
+    // Super still held while Hyprland injects Ctrl+C
+    expect(T.clipboardKey(k("c", { ctrlKey: true, metaKey: true }), true, false)).toBe("copy");
+  });
+
+  test("other keys and Alt combos are left to the shell", () => {
+    expect(T.clipboardKey(k("x", { ctrlKey: true }), true, false)).toBeNull();
+    expect(T.clipboardKey(k("c", { ctrlKey: true, altKey: true }), true, false)).toBeNull();
+    expect(T.clipboardKey(k("c"), true, false)).toBeNull();
+  });
+
+  test("macOS: Cmd+C copies a selection, Cmd+V goes the native way, Ctrl+C stays SIGINT", () => {
+    expect(T.clipboardKey(k("c", { metaKey: true }), true, true)).toBe("copy");
+    expect(T.clipboardKey(k("c", { metaKey: true }), false, true)).toBeNull();
+    expect(T.clipboardKey(k("v", { metaKey: true }), false, true)).toBeNull();
+    expect(T.clipboardKey(k("c", { ctrlKey: true }), true, true)).toBeNull();
+  });
+});
+
+describe("terminal copy & paste keys (#319)", () => {
+  const press = (term: any, key: string, mods: Record<string, boolean> = {}) => {
+    const e = { type: "keydown", key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, preventDefault: vi.fn(), ...mods };
+    return { handled: term.keyHandler(e) === false, e };
+  };
+
+  test("Ctrl+V pastes the system clipboard through xterm (bracketed paste) without the native paste", async () => {
+    T.newTerminal("/p");
+    const term = lastTerm();
+    clip.text = "echo hi";
+    const { handled, e } = press(term, "v", { ctrlKey: true });
+    await settle();
+    expect(handled).toBe(true);
+    expect(e.preventDefault).toHaveBeenCalled();
+    expect(term.pasted).toEqual(["echo hi"]);
+  });
+
+  test("Ctrl+C copies a selection and clears it; without one it goes to the shell", async () => {
+    T.newTerminal("/p");
+    const term = lastTerm();
+    term.selection = "some output";
+    expect(press(term, "c", { ctrlKey: true }).handled).toBe(true);
+    await settle();
+    expect(clip.text).toBe("some output");
+    expect(term.selection).toBe("");
+    expect(press(term, "c", { ctrlKey: true }).handled).toBe(false);
+  });
+
+  test("Ctrl+Shift+C copies and keeps the selection", async () => {
+    T.newTerminal("/p");
+    const term = lastTerm();
+    term.selection = "keep";
+    expect(press(term, "C", { ctrlKey: true, shiftKey: true }).handled).toBe(true);
+    await settle();
+    expect(clip.text).toBe("keep");
+    expect(term.selection).toBe("keep");
   });
 });

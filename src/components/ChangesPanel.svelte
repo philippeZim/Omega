@@ -112,8 +112,8 @@
     <div class="list">
       {#each git.changes as c (c.path)}
         {@const k = kind(c)}
-        <div class="row" role="button" tabindex="-1" ondblclick={() => openDiff(absPath(c.path))} oncontextmenu={(e) => menu(e, c)} onkeydown={() => {}} title={t("git.rowTitle", { status: t(LABEL[k]), path: c.orig ? `${c.orig} → ${c.path}` : c.path })}>
-          <button class="check" class:on={!git.excluded.includes(c.path)} onclick={() => toggle(c)} aria-label={t("git.select")}></button>
+        <div class="row" role="button" tabindex="-1" onclick={() => openDiff(absPath(c.path))} oncontextmenu={(e) => menu(e, c)} onkeydown={() => {}} title={t("git.rowTitle", { status: t(LABEL[k]), path: c.orig ? `${c.orig} → ${c.path}` : c.path })}>
+          <button class="check" class:on={!git.excluded.includes(c.path)} onclick={(e) => { e.stopPropagation(); toggle(c); }} aria-label={t("git.select")}></button>
           <span class="name {k}">{basename(c.path)}</span>
           <span class="dir">{c.path.includes("/") ? c.path.slice(0, c.path.lastIndexOf("/")) : ""}</span>
           {#if isGuestGit() && isStaged(c)}<span class="staged" title={t("git.staged")}>S</span>{/if}
@@ -156,7 +156,7 @@
   .listhead { display: flex; align-items: center; gap: 8px; padding: 6px 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--label-2); }
   .listhead span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .list { flex: 1; min-height: 60px; overflow-x: hidden; overflow-y: auto; }
-  .row { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px; border-radius: 9px; font-size: 12.5px; }
+  .row { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px; border-radius: 9px; font-size: 12.5px; cursor: default; }
   .row:hover { background: var(--fill-hover); }
   .check { width: 15px; height: 15px; flex-shrink: 0; border-radius: 5px; border: 1.4px solid var(--label-3); position: relative; transition: background 0.15s, border-color 0.15s; }
   .check.on, .check.partial { background: var(--accent); border-color: var(--accent); }

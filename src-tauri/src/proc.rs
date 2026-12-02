@@ -8,6 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
+use omega_core::proto::read_lsp_message as read_message;
+
 #[derive(Default)]
 pub struct ProcState {
     /// JSON-RPC endpoints (stdio pipes or TCP connections) by window-scoped id.
@@ -28,22 +30,42 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
     crate::env::which(cmd)
 }
 
+/// The window's project, if it is a folder on an SSH server: its tools are looked up there (#314).
+pub fn remote_project(window: &tauri::WebviewWindow) -> Option<crate::remote::Remote> {
+    crate::fs::root_of(window.label()).and_then(|r| r.to_str().and_then(crate::remote::of))
+}
+
 #[tauri::command]
-pub fn which_cmd(cmd: String) -> Option<String> {
+pub async fn which_cmd(window: tauri::WebviewWindow, cmd: String) -> Option<String> {
+    if let Some(r) = remote_project(&window) {
+        return crate::remote::procs::which(&r, &cmd).await.ok().flatten();
+    }
     which(&cmd).map(crate::env::norm)
 }
 
 /// True if `cmd --version` runs successfully (catches rustup proxies without the component).
 #[tauri::command]
-pub fn cmd_works(cmd: String) -> bool {
+pub async fn cmd_works(window: tauri::WebviewWindow, cmd: String) -> bool {
+    if let Some(r) = remote_project(&window) {
+        return crate::remote::procs::run(r, cmd, vec!["--version".into()], None).await.is_ok_and(|o| o.code == 0);
+    }
     which(&cmd).is_some_and(|exe| crate::env::command(exe).arg("--version").output().is_ok_and(|o| o.status.success()))
 }
 
-#[tauri::command]
-pub fn tools_dir() -> Result<String, String> {
+pub fn local_tools_dir() -> Result<String, String> {
     let d = crate::env::tools_dir();
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(crate::env::norm(d))
+}
+
+/// Omega's tools folder: on the server of the window's SSH project (`~/.omega-server/tools`, #315),
+/// else on this computer.
+#[tauri::command]
+pub async fn tools_dir(window: tauri::WebviewWindow) -> Result<String, String> {
+    if let Some(r) = remote_project(&window) {
+        return crate::remote::procs::tools_dir(&r).await;
+    }
+    local_tools_dir()
 }
 
 fn command(cmd: &str, args: &[String], cwd: Option<String>, env: Option<HashMap<String, String>>) -> Result<Command, String> {
@@ -60,7 +82,8 @@ fn command(cmd: &str, args: &[String], cwd: Option<String>, env: Option<HashMap<
 /// Reads one `Content-Length` framed message body. `None` on end of stream / read error
 /// (including EOF in the middle of a body). Headers other than `Content-Length` are ignored,
 /// blank lines before the header block are skipped.
-fn read_message<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
+#[cfg(any())]
+fn read_message_old<R: BufRead>(reader: &mut R) -> Option<Vec<u8>> {
     let mut len = None;
     loop {
         let mut line = String::new();
@@ -108,7 +131,7 @@ fn pump_lines(app: AppHandle, owner: String, id: String, stream: impl Read + Sen
 
 /// Starts a JSON-RPC server that talks over stdin/stdout (language servers, debugpy, gdb).
 #[tauri::command]
-pub fn proc_spawn(
+pub async fn proc_spawn(
     app: AppHandle,
     window: tauri::WebviewWindow,
     id: String,
@@ -117,6 +140,10 @@ pub fn proc_spawn(
     cwd: Option<String>,
     env: Option<HashMap<String, String>>,
 ) -> Result<(), String> {
+    // A server or adapter for a project on an SSH server runs there (#314).
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::spawn(app, window.label().to_string(), id, r, cmd, args, env, false).await.map(|_| ());
+    }
     let mut child = command(&cmd, &args, cwd, env)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -147,6 +174,9 @@ pub async fn proc_spawn_tcp(
     cwd: Option<String>,
     env: Option<HashMap<String, String>>,
 ) -> Result<u16, String> {
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::spawn(app, window.label().to_string(), id, r, cmd, args, env, true).await;
+    }
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let args: Vec<String> = args.into_iter().map(|a| a.replace("{port}", &port.to_string())).collect();
     let mut child = command(&cmd, &args, cwd, env)?
@@ -167,6 +197,9 @@ pub async fn proc_spawn_tcp(
 /// Opens a JSON-RPC connection to a TCP port (debug adapters, java-debug, js-debug child sessions).
 #[tauri::command]
 pub async fn proc_connect(app: AppHandle, window: tauri::WebviewWindow, id: String, port: u16) -> Result<(), String> {
+    if let Some(r) = crate::remote::procs::connect(app.clone(), window.label().to_string(), id.clone(), port).await {
+        return r;
+    }
     let stream = tauri::async_runtime::spawn_blocking(move || {
         let mut last = String::new();
         for _ in 0..100 {
@@ -190,6 +223,9 @@ pub async fn proc_connect(app: AppHandle, window: tauri::WebviewWindow, id: Stri
 
 #[tauri::command]
 pub fn proc_send(app: AppHandle, window: tauri::WebviewWindow, id: String, msg: String) -> Result<(), String> {
+    if let Some(r) = crate::remote::procs::send(window.label(), &id, msg.clone()) {
+        return r;
+    }
     let state = app.state::<ProcState>();
     let mut conns = state.conns.lock().unwrap();
     let (_, w) = conns.get_mut(&crate::windows::key(window.label(), &id)).ok_or("proc:not_connected")?;
@@ -199,6 +235,9 @@ pub fn proc_send(app: AppHandle, window: tauri::WebviewWindow, id: String, msg: 
 
 #[tauri::command]
 pub fn proc_kill(app: AppHandle, window: tauri::WebviewWindow, id: String) {
+    if crate::remote::procs::kill(window.label(), &id) {
+        return;
+    }
     let state = app.state::<ProcState>();
     let key = crate::windows::key(window.label(), &id);
     if let Some(w) = state.conns.lock().unwrap().remove(&key) {
@@ -331,9 +370,18 @@ pub struct Captured {
     stderr: String,
 }
 
+impl From<omega_core::proto::Captured> for Captured {
+    fn from(c: omega_core::proto::Captured) -> Self {
+        Captured { code: c.code, stdout: c.stdout, stderr: c.stderr }
+    }
+}
+
 /// Runs a command to completion and returns its output (builds before debugging).
 #[tauri::command]
 pub async fn run_capture(cmd: String, args: Vec<String>, cwd: Option<String>) -> Result<Captured, String> {
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::run(r, cmd, args, None).await.map(Captured::from);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let out = command(&cmd, &args, cwd, None)?.output().map_err(|e| e.to_string())?;
         Ok(Captured {
@@ -373,6 +421,21 @@ const SHARED_INSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `done` is written after a successful install, so a half-finished one is never taken for done.
 #[tauri::command]
 pub async fn run_shared_install(cmd: String, args: Vec<String>, cwd: Option<String>, done: String) -> Result<Captured, String> {
+    // Into the tools folder of an SSH server (#315): the marker lives there too.
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        if let Some(d) = crate::remote::of(&done) {
+            if d.call::<bool>(omega_core::proto::Op::Exists { path: d.path.clone() }).await.unwrap_or(false) {
+                return Ok(Captured { code: 0, stdout: String::new(), stderr: String::new() });
+            }
+        }
+        let out = crate::remote::procs::run(r, cmd, args, None).await?;
+        if out.code == 0 {
+            if let Some(d) = crate::remote::of(&done) {
+                d.call::<()>(omega_core::proto::Op::WriteFile { path: d.path.clone(), data: omega_core::proto::Bytes(Vec::new()) }).await?;
+            }
+        }
+        return Ok(Captured::from(out));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         run_once(&SHARED_INSTALL, Path::new(&done), SHARED_INSTALL_WAIT, || output_limited(&mut command(&cmd, &args, cwd, None)?, SHARED_INSTALL_LIMIT))
     })
@@ -465,6 +528,9 @@ fn run_registered(children: &Mutex<HashMap<String, Child>>, trees: &Mutex<HashSe
 /// on Unix, the actions it started (not one that detached itself with `setsid`).
 #[tauri::command]
 pub async fn run_killable(app: AppHandle, window: tauri::WebviewWindow, id: String, cmd: String, args: Vec<String>, cwd: Option<String>) -> Result<Captured, String> {
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        return crate::remote::procs::run(r, cmd, args, Some((app, window.label().to_string(), id))).await.map(Captured::from);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut c = command(&cmd, &args, cwd, None)?;
         let state = app.state::<ProcState>();
@@ -476,8 +542,33 @@ pub async fn run_killable(app: AppHandle, window: tauri::WebviewWindow, id: Stri
 
 /// Installs a language server into the app's tools dir. Returns the executable path.
 #[tauri::command]
-pub async fn install_server(app: AppHandle, kind: String) -> Result<String, String> {
-    let dir = PathBuf::from(tools_dir()?);
+pub async fn install_server(app: AppHandle, window: tauri::WebviewWindow, kind: String) -> Result<String, String> {
+    // A project on an SSH server gets the server there: npm or rustup on that server (#315).
+    if let Some(r) = remote_project(&window) {
+        let tools = crate::remote::procs::tools_dir(&r).await?;
+        return match kind.as_str() {
+            "python" | "typescript" => {
+                let target = format!("{tools}/{kind}");
+                let mut args = vec!["install".to_string(), "--prefix".into(), target.clone(), "--no-fund".into(), "--no-audit".into()];
+                args.extend(npm_packages(&kind).iter().map(|p| p.to_string()));
+                let out = crate::remote::procs::run(r, "npm".into(), args, None).await?;
+                if out.code != 0 {
+                    return Err(out.stderr.chars().take(800).collect());
+                }
+                let bin = if kind == "python" { "basedpyright-langserver" } else { "typescript-language-server" };
+                Ok(format!("{target}/node_modules/.bin/{bin}"))
+            }
+            "rust" => {
+                let out = crate::remote::procs::run(r, "rustup".into(), vec!["component".into(), "add".into(), "rust-analyzer".into()], None).await?;
+                if out.code != 0 {
+                    return Err(out.stderr.chars().take(800).collect());
+                }
+                Ok("rust-analyzer".into())
+            }
+            _ => Err(format!("ssh:install_on_server:{kind}")),
+        };
+    }
+    let dir = PathBuf::from(local_tools_dir()?);
     tauri::async_runtime::spawn_blocking(move || {
         let run = |cmd: &mut Command| -> Result<(), String> {
             let out = cmd.output().map_err(|e| e.to_string())?;
@@ -524,8 +615,23 @@ fn npm_packages(kind: &str) -> &'static [&'static str] {
 
 /// Installs a debug adapter into the tools dir and returns its main path.
 #[tauri::command]
-pub async fn install_debugger(app: AppHandle, kind: String) -> Result<String, String> {
-    let dir = PathBuf::from(tools_dir()?);
+pub async fn install_debugger(app: AppHandle, window: tauri::WebviewWindow, kind: String) -> Result<String, String> {
+    // On an SSH server only what its own Python can install (#315); the others are installed there by hand.
+    if let Some(r) = remote_project(&window) {
+        if kind != "debugpy" {
+            return Err(format!("ssh:install_on_server:{kind}"));
+        }
+        let target = format!("{}/debugpy", crate::remote::procs::tools_dir(&r).await?);
+        let uv = crate::remote::procs::which(&r, "uv").await?.is_some();
+        let out = if uv {
+            crate::remote::procs::run(r.clone(), "uv".into(), ["pip", "install", "--quiet", "--upgrade", "--target", &target, "debugpy"].map(String::from).to_vec(), None).await?
+        } else {
+            let py = if crate::remote::procs::which(&r, "python3").await?.is_some() { "python3" } else { "python" };
+            crate::remote::procs::run(r.clone(), py.into(), ["-m", "pip", "install", "--quiet", "--upgrade", "--target", &target, "debugpy"].map(String::from).to_vec(), None).await?
+        };
+        return if out.code == 0 { Ok(target) } else { Err("proc:debugpy_failed".into()) };
+    }
+    let dir = PathBuf::from(local_tools_dir()?);
     tauri::async_runtime::spawn_blocking(move || match kind.as_str() {
         "codelldb" => {
             let plat = match (std::env::consts::OS, std::env::consts::ARCH) {

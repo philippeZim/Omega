@@ -264,7 +264,21 @@ fn apply_git_guard(cmd: &mut CommandBuilder) {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pty_spawn(app: AppHandle, window: tauri::WebviewWindow, id: String, cwd: Option<String>, cols: u16, rows: u16, kind: Option<String>, shell: Option<String>, command: Option<String>) -> Result<(), String> {
+pub async fn pty_spawn(app: AppHandle, window: tauri::WebviewWindow, id: String, cwd: Option<String>, cols: u16, rows: u16, kind: Option<String>, shell: Option<String>, command: Option<String>) -> Result<(), String> {
+    // A terminal in a folder on an SSH server runs there (#314).
+    // A guest's shell of a host's project on a server runs there too, with a guest's limits (#316).
+    if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
+        let owner = window.label().to_string();
+        pty_kill_local(&app, &owner, &id);
+        let rk = match (&command, kind.as_deref()) {
+            (Some(_), _) => crate::remote::procs::PtyKind::Command,
+            (None, Some("guest-shell")) => crate::remote::procs::PtyKind::Guest,
+            _ => crate::remote::procs::PtyKind::Shell,
+        };
+        return crate::remote::procs::pty_spawn(app, owner, id, r, cols, rows, command, rk).await;
+    }
+    // The same id may have been a terminal on a server before.
+    crate::remote::procs::pty_kill(window.label(), &id);
     let pair = native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
@@ -362,6 +376,9 @@ pub fn pty_spawn(app: AppHandle, window: tauri::WebviewWindow, id: String, cwd: 
 
 #[tauri::command]
 pub fn pty_write(app: AppHandle, window: tauri::WebviewWindow, id: String, data: String) -> Result<(), String> {
+    if let Some(r) = crate::remote::procs::pty_write(window.label(), &id, data.as_bytes().to_vec()) {
+        return r;
+    }
     let state = app.state::<PtyState>();
     let mut sessions = state.sessions.lock().unwrap();
     let s = sessions.get_mut(&crate::windows::key(window.label(), &id)).ok_or("terminal does not exist")?;
@@ -465,9 +482,12 @@ fn shell_in_foreground(_: &Session) -> bool {
 
 /// Input from a Code Together guest. `target` says what the host means to reach: "task" only
 /// lands in a live Build/Run command, "shell" only in a shell granted to a guest. Never blocks.
-#[tauri::command(async)]
-pub fn pty_write_guest(app: AppHandle, window: tauri::WebviewWindow, id: String, data: String, target: String) -> Result<(), String> {
+#[tauri::command]
+pub async fn pty_write_guest(app: AppHandle, window: tauri::WebviewWindow, id: String, data: String, target: String) -> Result<(), String> {
     crate::collab::guard(&app, &window, None).map_err(|_| "pty:ended".to_string())?;
+    if let Some(r) = crate::remote::procs::pty_write_guest(window.label(), &id, data.as_bytes().to_vec(), &target, is_interactive_shell).await {
+        return r;
+    }
     let state = app.state::<PtyState>();
     let mut sessions = state.sessions.lock().unwrap();
     let s = sessions.get_mut(&crate::windows::key(window.label(), &id)).ok_or("pty:ended")?;
@@ -487,6 +507,9 @@ fn guest_may_write(s: &mut Session, target: &str) -> bool {
 
 #[tauri::command]
 pub fn pty_resize(app: AppHandle, window: tauri::WebviewWindow, id: String, cols: u16, rows: u16) -> Result<(), String> {
+    if crate::remote::procs::pty_resize(window.label(), &id, cols, rows) {
+        return Ok(());
+    }
     let state = app.state::<PtyState>();
     let sessions = state.sessions.lock().unwrap();
     if let Some(s) = sessions.get(&crate::windows::key(window.label(), &id)) {
@@ -586,7 +609,14 @@ fn end_session(mut s: Session) {
 
 #[tauri::command]
 pub fn pty_kill(app: AppHandle, window: tauri::WebviewWindow, id: String) {
-    let session = app.state::<PtyState>().sessions.lock().unwrap().remove(&crate::windows::key(window.label(), &id));
+    if crate::remote::procs::pty_kill(window.label(), &id) {
+        return;
+    }
+    pty_kill_local(&app, window.label(), &id);
+}
+
+fn pty_kill_local(app: &AppHandle, owner: &str, id: &str) {
+    let session = app.state::<PtyState>().sessions.lock().unwrap().remove(&crate::windows::key(owner, id));
     if let Some(s) = session {
         end_session(s);
     }

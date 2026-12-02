@@ -2,6 +2,27 @@
 
 All notable changes to Omega are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Omega uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-02
+
+### Added
+
+- **SSH remote projects:** open a folder on a server over SSH and work there like on a local folder. Add connections in the new SSH Connections dialog or pick a host from `~/.ssh/config`, then choose the folder on the server. Omega asks for passwords, passphrases and host keys itself. The terminal, find in files, Git, Run, language servers, the debugger and LaTeX all run on the server. Omega installs the tools it needs there in `~/.omega-server`.
+- **Code Together with remote projects:** share a project that lives on an SSH server. Guest terminals run on the server.
+- **Port forwarding:** forward a port from the server in the SSH chip's menu. Clicking a `localhost` link in a remote terminal forwards its port automatically.
+- **Auto-reconnect:** a lost SSH connection comes back by itself, and unsaved work is kept. Remote terminals start again once the connection is back.
+- **Run configurations:** besides the automatic "Current file", a project can have named run configurations, chosen in a switcher next to Run. Run, Build and Debug use the selected one. There are types for Python, Node/TypeScript, native programs (C, C++, Rust …), Go, Java, Scala, OCaml, Mojo and free commands. Each one has its own arguments, working folder, environment and an optional build step. "From current file" turns what Omega would run automatically into a configuration you can edit. They are saved per project, and you can also keep them in `.omega/run.json` in the project.
+
+### Changed
+
+- The Changes panel opens a file's diff with a single click instead of a double click.
+
+### Fixed
+
+- **Terminal copy & paste on Linux:** copy and paste in the terminal now use the system clipboard. Ctrl+C copies a selection (and still interrupts when nothing is selected), Ctrl+V pastes, and Ctrl+Shift+C/V keep working. On Omarchy, Super+C/V work too.
+- On macOS, Cmd+V no longer pastes twice in the terminal.
+- Language servers notice files that change outside Omega, for example from a terminal or `git pull`. A newly created module no longer stays unresolved until a restart.
+- The mouse pointer no longer turns into a text cursor over file names in the Changes panel.
+
 ## [0.2.2] - 2026-11-30
 
 ### Added

@@ -44,6 +44,7 @@ export function modeExtensions(mode: Mode, rawPath: string | null): Extension {
   // Shared files of a collab session (guest side): highlighting by extension, language
   // intelligence from the host's server, no debugger or git – those run on the host.
   const remote = !!rawPath && rawPath.startsWith("collab:");
+  // Files of an SSH remote project get their language server on the server (#315).
   const path = remote ? null : rawPath;
   switch (mode) {
     case "text":
