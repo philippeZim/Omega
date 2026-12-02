@@ -51,6 +51,8 @@ export const ssh = $state({
   state: {} as Record<string, ConnState>,
   /** The last error per connection, until the next attempt. */
   error: {} as Record<string, string>,
+  /** What each connected server told about itself (OS, home folder). */
+  info: {} as Record<string, RemoteInfo>,
   /** Questions from ssh (passwords, unknown host keys), oldest first. */
   prompts: [] as SshPrompt[],
   /** The manager dialog: closed, the list, the form for a connection, or the folder picker. */
@@ -73,6 +75,9 @@ export function sshParts(p: string | null | undefined): { id: string; path: stri
 
 /** The remote path of a server path on connection `id`. */
 export const sshPath = (id: string, server: string) => SCHEME + id + (server.startsWith("/") ? server : "/" + server);
+
+/** A command line as it runs on the server: remote paths become server paths (like the backend does). */
+export const serverPaths = (text: string) => text.replace(/ssh:\/\/[A-Za-z0-9_-]+\/(?=[A-Za-z]:)/g, "").replace(/ssh:\/\/[A-Za-z0-9_-]+(?=\/)/g, "");
 
 export const connById = (id: string) => ssh.conns.find((c) => c.id === id) ?? null;
 
@@ -145,6 +150,7 @@ export function connect(id: string): Promise<RemoteInfo> {
     p = Promise.resolve(invoke<RemoteInfo>("ssh_connect", { id }))
       .then((info) => {
         ssh.state[id] = "connected";
+        ssh.info[id] = info;
         return info;
       })
       .catch((e) => {

@@ -15,7 +15,8 @@ import { closeLspDoc, notifyFilesChanged, saveLspDoc } from "./code/lsp.svelte";
 import { renameHooks } from "./code/rename.svelte";
 import { t } from "./i18n/index.svelte";
 import { onFilesChanged, watchRoot } from "./fsWatch.svelte";
-import { connect, isSshPath, onConnected, rememberFolder, sshParts } from "./remote/ssh.svelte";
+import { connect, connById, connLabel, isSshPath, onConnected, rememberFolder, ssh, sshParts } from "./remote/ssh.svelte";
+import { setRunTarget, type OS } from "./platform";
 import { detectEol, fromDisk, toDisk, type Eol } from "./eol";
 import { findHeadingLine } from "./headingAnchor";
 import { blockedAsGuest, guestGuard } from "./collab/guard";
@@ -1269,17 +1270,29 @@ export function setRoot(dir: string | null) {
   else localStorage.removeItem("root");
   app.treeVersion++;
   watchRoot(dir);
+  syncRunTarget();
   if (isSshPath(dir)) {
     rememberFolder(dir!);
     connectRoot();
   }
+}
+
+/** Build, Run and debug commands follow the project: on its SSH server, or here (#314). */
+function syncRunTarget() {
+  const parts = isSshPath(app.root) ? sshParts(app.root) : null;
+  if (!parts) return setRunTarget(null, null);
+  const info = ssh.info[parts.id];
+  if (!info) return;
+  const tmp = joinPath(info.home, ".omega-server/tmp");
+  setRunTarget(info.os as OS, tmp, connLabel(connById(parts.id), parts.id));
+  fsApi.createDir(tmp).catch(() => {});
 }
 watchRoot(app.root);
 
 /** A folder on an SSH server needs its connection: connect (asking for a password if needed). */
 function connectRoot() {
   const parts = isSshPath(app.root) ? sshParts(app.root) : null;
-  if (parts) connect(parts.id).catch(() => {});
+  if (parts) connect(parts.id).then(syncRunTarget, () => {});
 }
 connectRoot();
 
@@ -1287,6 +1300,7 @@ connectRoot();
 onConnected((id) => {
   if (isSshPath(app.root) && sshParts(app.root)?.id === id) {
     watchRoot(app.root);
+    syncRunTarget();
     app.treeVersion++;
   }
 });

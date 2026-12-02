@@ -6,7 +6,7 @@ import * as ed from "../editor";
 import { fsApi, dirname } from "../api";
 import { ui } from "../ui.svelte";
 import { t } from "../i18n/index.svelte";
-import { isSshPath } from "../remote/ssh.svelte";
+import { sshErrorText } from "../fsError";
 import { activeRemote, type RemoteQuery, type RemoteSearch, type ReplaceReport } from "./remote";
 
 export interface Hit {
@@ -69,7 +69,8 @@ listen<{ id: number; files: number; hits: number; truncated: boolean; error: str
   find.files = e.payload.files;
   find.total = e.payload.hits;
   find.truncated = e.payload.truncated;
-  find.error = e.payload.error;
+  // A search on an SSH server fails with "ssh:…" when its connection drops (#314).
+  find.error = e.payload.error?.startsWith("ssh:") ? sshErrorText(e.payload.error) : e.payload.error;
 });
 
 export function persistOptions() {
@@ -155,12 +156,6 @@ export function runSearch(delay = 100) {
     const opts = searchOpts();
     if (find.scope === "open" && !opts.files.length) {
       find.running = false;
-      return;
-    }
-    // Searching files on an SSH server comes with #314; until then say so instead of "no results".
-    if (isSshPath(root) || opts.files.some(isSshPath)) {
-      find.running = false;
-      find.error = t("remote.unsupported");
       return;
     }
     currentId = nextSearchId();

@@ -6,7 +6,7 @@
  * paths, git sources, options and anything else a tool would read as more than a registry package
  * are refused. What passes is quoted as one word by `quotePackageArg`.
  */
-import { IS_WIN } from "../platform";
+import { runWin } from "../platform";
 import type { ProjectKind } from "./projects";
 
 export type PackageInput = "add" | "remove";
@@ -117,7 +117,7 @@ export const validScriptName = (s: string) => s.length <= PACKAGE_LIMITS.length 
  * One shell word for a validated package. The grammar above excludes both quote characters, `$`,
  * `%`, backslash, backtick and all whitespace, so nothing can end or expand the quoted word.
  */
-export function quotePackageArg(token: string, windows = IS_WIN): string {
+export function quotePackageArg(token: string, windows = runWin()): string {
   if (/^[A-Za-z0-9._@/-]+$/.test(token)) return token;
   return windows ? `"${token}"` : `'${token}'`;
 }

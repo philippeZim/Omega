@@ -1,10 +1,9 @@
 //! Project-wide text search (ripgrep's `ignore` walker + `regex`), streamed to the UI.
 //! A new search cancels the previous one. Respects .gitignore and skips dependency/build dirs.
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use regex::RegexBuilder;
+pub use omega_core::search::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,102 +23,19 @@ pub fn cancel_window(owner: &str) {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchOptions {
-    query: String,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    /// e.g. "*.py,!test*" (empty = all files)
-    mask: String,
-    /// Restrict to these absolute files (scope "open files"); empty = walk `root`.
-    files: Vec<String>,
-    max_results: usize,
+#[derive(Serialize, Clone)]
+pub(crate) struct Batch {
+    pub id: u64,
+    pub hits: Vec<Hit>,
 }
 
 #[derive(Serialize, Clone)]
-pub struct Hit {
-    file: String,
-    line: usize,
-    /// UTF-16 column offsets of every match on the line (start, end).
-    ranges: Vec<(usize, usize)>,
-    text: String,
-    /// Guest searches: the version of the whole line, as `text` can be cut short.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-}
-
-#[derive(Serialize, Clone)]
-struct Batch {
-    id: u64,
-    hits: Vec<Hit>,
-}
-
-#[derive(Serialize, Clone)]
-struct Done {
-    id: u64,
-    files: usize,
-    hits: usize,
-    truncated: bool,
-    error: Option<String>,
-}
-
-const SKIP_DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".venv", "venv", ".git", ".idea", ".gradle", ".mypy_cache", ".pytest_cache", "dist", "build"];
-
-fn build_mask(mask: &str) -> Result<(Option<GlobSet>, Option<GlobSet>), String> {
-    let (mut inc, mut exc) = (GlobSetBuilder::new(), GlobSetBuilder::new());
-    let (mut has_inc, mut has_exc) = (false, false);
-    for part in mask.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
-        let (neg, pat) = part.strip_prefix('!').map(|p| (true, p)).unwrap_or((false, part));
-        // Bare names match anywhere: "*.py" → "**/*.py"
-        let pat = if pat.contains('/') { pat.to_string() } else { format!("**/{pat}") };
-        let g = Glob::new(&pat).map_err(|e| e.to_string())?;
-        if neg {
-            exc.add(g);
-            has_exc = true;
-        } else {
-            inc.add(g);
-            has_inc = true;
-        }
-    }
-    let b = |b: GlobSetBuilder, has: bool| -> Result<Option<GlobSet>, String> { if has { b.build().map(Some).map_err(|e| e.to_string()) } else { Ok(None) } };
-    Ok((b(inc, has_inc)?, b(exc, has_exc)?))
-}
-
-fn utf16_col(line: &str, byte: usize) -> usize {
-    line[..byte].encode_utf16().count()
-}
-
-fn regex_builder(query: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> RegexBuilder {
-    let pattern = if is_regex { query.to_string() } else { regex::escape(query) };
-    let pattern = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern };
-    let mut b = RegexBuilder::new(&pattern);
-    b.case_insensitive(!case_sensitive);
-    b
-}
-
-fn build_regex(query: &str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> Result<regex::Regex, regex::Error> {
-    regex_builder(query, case_sensitive, whole_word, is_regex).build()
-}
-
-/// Matches every line of one file. `total` counts matches across files; returns the hits and
-/// whether `max_results` was reached (stops after the line that reached it).
-fn match_text(re: &regex::Regex, file: &str, text: &str, total: &mut usize, max_results: usize) -> (Vec<Hit>, bool) {
-    let mut hits = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let ranges: Vec<(usize, usize)> = re.find_iter(line).filter(|m| m.end() > m.start()).map(|m| (utf16_col(line, m.start()), utf16_col(line, m.end()))).collect();
-        if ranges.is_empty() {
-            continue;
-        }
-        *total += ranges.len();
-        let shown: String = line.chars().take(400).collect();
-        hits.push(Hit { file: file.to_string(), line: n + 1, ranges, text: shown, version: None });
-        if *total >= max_results {
-            return (hits, true);
-        }
-    }
-    (hits, false)
+pub(crate) struct Done {
+    pub id: u64,
+    pub files: usize,
+    pub hits: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
 }
 
 #[tauri::command]
@@ -128,166 +44,36 @@ pub fn search_text(app: AppHandle, window: tauri::WebviewWindow, id: u64, root: 
     let slot = current(&owner);
     // The caller picks the id so it can match events that arrive before this call returns.
     slot.store(id, Ordering::SeqCst);
+    // A folder on an SSH server is searched by its agent (#314).
+    if let Some(r) = crate::remote::of(&root) {
+        crate::remote::procs::search_text(app, owner, id, r, opts, slot);
+        return Ok(id);
+    }
     if opts.query.is_empty() {
         crate::windows::emit(&app, &owner, "search-done", Done { id, files: 0, hits: 0, truncated: false, error: None });
         return Ok(id);
     }
-    let re = match build_regex(&opts.query, opts.case_sensitive, opts.whole_word, opts.regex) {
-        Ok(r) => Arc::new(r),
-        Err(e) => {
-            crate::windows::emit(&app, &owner, "search-done", Done { id, files: 0, hits: 0, truncated: false, error: Some(e.to_string()) });
-            return Ok(id);
-        }
-    };
-    let (inc, exc) = build_mask(&opts.mask)?;
-
     std::thread::spawn(move || {
         let cancelled = || slot.load(Ordering::SeqCst) != id;
-        let Some(paths) = candidates(&root, &opts, &inc, &exc, &cancelled, None) else { return };
-
-        let (mut total, mut files_with_hits, mut truncated) = (0usize, 0usize, false);
-        let mut batch: Vec<Hit> = Vec::new();
-        let mut last_emit = std::time::Instant::now();
-        for path in paths {
-            if cancelled() {
-                return;
-            }
-            let Some(text) = read_text(&path) else { continue };
-            let (hits, t) = match_text(&re, &crate::env::norm(&path), &text, &mut total, opts.max_results);
-            if !hits.is_empty() {
-                files_with_hits += 1;
-            }
-            batch.extend(hits);
-            truncated = t;
-            if batch.len() >= 200 || (last_emit.elapsed().as_millis() > 60 && !batch.is_empty()) {
-                crate::windows::emit(&app, &owner, "search-hits", Batch { id, hits: std::mem::take(&mut batch) });
-                last_emit = std::time::Instant::now();
-            }
-            if truncated {
-                break;
-            }
-        }
-        if !batch.is_empty() {
-            crate::windows::emit(&app, &owner, "search-hits", Batch { id, hits: batch });
-        }
-        crate::windows::emit(&app, &owner, "search-done", Done { id, files: files_with_hits, hits: total, truncated, error: None });
+        let mut emit = |hits: Vec<Hit>| crate::windows::emit(&app, &owner, "search-hits", Batch { id, hits });
+        let Some(sum) = search_streaming(&root, &opts, &cancelled, &mut emit) else { return };
+        crate::windows::emit(&app, &owner, "search-done", Done { id, files: sum.files, hits: sum.hits, truncated: sum.truncated, error: sum.error });
     });
     Ok(id)
 }
 
-/// Where a guest's walk ends early. `hit` tells the guest that the result is incomplete.
-struct WalkLimit {
-    max: usize,
-    deadline: std::time::Instant,
-    hit: std::cell::Cell<bool>,
-}
-
-impl WalkLimit {
-    fn reached(&self, found: usize) -> bool {
-        let over = found >= self.max || std::time::Instant::now() > self.deadline;
-        if over {
-            self.hit.set(true);
-        }
-        over
-    }
-}
-
-/// The files a search looks at: every non-ignored file under `root` (or `opts.files`), filtered by
-/// the mask. `None` if the search was cancelled while walking.
-fn candidates(root: &str, opts: &SearchOptions, inc: &Option<GlobSet>, exc: &Option<GlobSet>, cancelled: &dyn Fn() -> bool, limit: Option<&WalkLimit>) -> Option<Vec<std::path::PathBuf>> {
-    let root_path = std::path::Path::new(root);
-    let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    if opts.files.is_empty() {
-        let walker = ignore::WalkBuilder::new(root)
-            .hidden(true)
-            .git_ignore(true)
-            .git_global(true)
-            .parents(true)
-            .require_git(false)
-            .filter_entry(|e| !(e.file_type().is_some_and(|t| t.is_dir()) && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())))
-            .build();
-        for entry in walker.flatten() {
-            if cancelled() {
-                return None;
-            }
-            if limit.is_some_and(|l| l.reached(paths.len())) {
-                break;
-            }
-            if entry.file_type().is_some_and(|t| t.is_file()) {
-                paths.push(entry.into_path());
-            }
-        }
-    } else {
-        paths = opts.files.iter().map(std::path::PathBuf::from).collect();
-    }
-    paths.retain(|path| {
-        // Globs use "/" (also on Windows).
-        let rel = crate::env::norm(path.strip_prefix(root_path).unwrap_or(path));
-        inc.as_ref().is_none_or(|i| i.is_match(rel.as_str())) && !exc.as_ref().is_some_and(|x| x.is_match(rel.as_str()))
-    });
-    Some(paths)
-}
-
-const MAX_TEXT: u64 = 8 * 1024 * 1024;
-
-/// Opens a regular file for reading. Anything else (FIFO, device, folder) is refused without
-/// blocking on it, also if the path is swapped for one between the check and the open.
-fn open_regular(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_file().then_some((file, meta))
-}
-
-/// At most `MAX_TEXT` bytes of an open file; `None` if it holds more.
-fn read_bounded(file: &mut std::fs::File, size: u64) -> Option<Vec<u8>> {
-    if size > MAX_TEXT {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.take(MAX_TEXT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_TEXT).then_some(bytes)
-}
-
-/// The file's text, or `None` for unreadable, binary, huge or non-UTF-8 files (never searched).
-fn read_text(path: &std::path::Path) -> Option<String> {
-    let (mut file, meta) = open_regular(path)?;
-    let bytes = read_bounded(&mut file, meta.len())?;
-    if bytes[..bytes.len().min(8000)].contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-/// Every file in the search scope with at least one match, without a result cap (Replace All
-/// when the hit list was truncated).
-fn matching_files(root: &str, opts: &SearchOptions) -> Result<Vec<String>, String> {
-    if opts.query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let re = build_regex(&opts.query, opts.case_sensitive, opts.whole_word, opts.regex).map_err(|e| e.to_string())?;
-    let (inc, exc) = build_mask(&opts.mask)?;
-    let paths = candidates(root, opts, &inc, &exc, &|| false, None).unwrap_or_default();
-    Ok(paths.iter().filter(|p| read_text(p).is_some_and(|t| re.find_iter(&t).any(|m| m.end() > m.start()))).map(|p| crate::env::norm(p)).collect())
-}
-
 #[tauri::command]
 pub async fn search_files(root: String, opts: SearchOptions) -> Result<Vec<String>, String> {
+    if let Some(r) = crate::remote::of(&root) {
+        return crate::remote::procs::search_files(r, opts).await;
+    }
     tauri::async_runtime::spawn_blocking(move || matching_files(&root, &opts)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn search_cancel(window: tauri::WebviewWindow) {
     current(window.label()).store(0, Ordering::SeqCst);
+    crate::remote::procs::cancel_search(window.label());
 }
 
 // ------------------------------------------------------------------ Code Together guests
