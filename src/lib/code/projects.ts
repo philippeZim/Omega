@@ -38,8 +38,10 @@ export interface Action {
   usesFile?: boolean;
   /** Runs after saving, right before the command (refreshes a private copy of the file). */
   prepare?: () => Promise<void>;
-  /** The program a single-file build writes (unquoted): `{out}` in a custom command (#320). */
+  /** The program a single-file build writes (unquoted): `{out}` in its commands (#320). */
   out?: string;
+  /** Folder the command (not its build step) runs in; default: the project root. */
+  cwd?: string;
 }
 
 export interface Project {
@@ -47,8 +49,6 @@ export interface Project {
   root: string;
   label: string;
   run: Action | null;
-  /** The detected run action when the user replaced it with a custom command (see runner). */
-  defaultRun?: Action | null;
   build: Action | null;
   test: Action | null;
   more: Action[];
@@ -263,7 +263,7 @@ const RUN = "Shift+F10", BUILD = "Ctrl+F9";
 
 /** tsx without a local install. pnpm 10+ blocks esbuild's build script and asks interactively
  *  which builds to allow, which hangs the Run tab; `--allow-build` answers that up front. */
-const TSX_DLX = "pnpm dlx --allow-build=esbuild tsx";
+export const TSX_DLX = "pnpm dlx --allow-build=esbuild tsx";
 
 /** Action whose label and argument prompt follow the UI language (getters re-read the locale). */
 function act(id: string, label: Key, cmd: string, opts: { shortcut?: string; ask?: () => string; suggest?: Suggest; arg?: Action["arg"]; pre?: string; setup?: Action["setup"]; usesFile?: boolean; prepare?: Action["prepare"]; out?: string } = {}): Action {

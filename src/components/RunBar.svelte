@@ -1,7 +1,8 @@
 <script lang="ts">
   import { app, activeTab } from "../lib/state.svelte";
   import { ui } from "../lib/ui.svelte";
-  import { runner, runnerRemote, refreshProject, runAction, stopRun, editRunCommand, resetRunCommand, chooseVersion } from "../lib/code/runner.svelte";
+  import { runner, runnerRemote, refreshProject, runAction, stopRun, chooseVersion, runSelected, buildSelected, activeConfig } from "../lib/code/runner.svelte";
+  import { runConfigs, selectRunConfig, openRunConfigs, debuggerOf } from "../lib/code/runConfigs.svelte";
   import { startDebugging, stopDebugging } from "../lib/debug/debugger.svelte";
   import { dbg } from "../lib/debug/store.svelte";
   import { effectiveLang, overrideFor } from "../lib/code/langOverride.svelte";
@@ -22,7 +23,8 @@
   }
 
   const lang = $derived(effectiveLang(file));
-  const canDebug = $derived(!!lang?.server);
+  const cfg = $derived((void runConfigs.version, void runnerRemote.project, activeConfig()));
+  const canDebug = $derived(cfg ? !!debuggerOf(cfg) : !!lang?.server);
   const debugging = $derived(dbg.status === "running" || dbg.status === "stopped" || dbg.status === "starting");
 
   $effect(() => {
@@ -35,11 +37,23 @@
 
   const p = $derived(runner.project);
 
-  // A guest can't change the host's run command yet: the entry says so instead of doing nothing.
-  const runItems = () => runnerRemote.project ? [{ label: t("code.rb.runCmdOnHost") }] : [
-    { label: t("code.rb.editRunCmd"), action: editRunCommand },
-    ...(p?.defaultRun !== undefined ? [{ label: t("code.rb.resetRunCmd"), action: resetRunCommand }] : []),
+  // A guest runs what the host's project offers: configurations are the host's own.
+  const configItems = () => runnerRemote.project ? [{ label: t("code.rc.onHost") }] : [
+    { label: t("code.rc.currentFile"), shortcut: cfg ? "" : "✓", action: () => selectRunConfig("") },
+    ...(runConfigs.list.length ? [{ label: "", separator: true }] : []),
+    ...runConfigs.list.map((c) => ({ label: c.name, shortcut: cfg?.id === c.id ? "✓" : "", action: () => selectRunConfig(c.id) })),
+    { label: "", separator: true },
+    { label: t("code.rc.saveCurrent"), action: () => openRunConfigs({ add: "current" }) },
+    { label: t("code.rc.newConfig"), action: () => openRunConfigs({ add: "blank" }) },
+    { label: t("code.rc.edit"), action: () => openRunConfigs(cfg ? { select: cfg.id } : {}) },
   ];
+
+  function configMenu(e: MouseEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    ui.openMenu(new MouseEvent("contextmenu", { clientX: r.left, clientY: r.bottom + 8 }), configItems());
+  }
+  const showConfigs = $derived(!runnerRemote.project && !!runConfigs.root);
+  const build = $derived(cfg?.build.trim() ? { label: t("code.act.build") } : p?.build);
 
   // Version chip: one setting → pick directly; several (Rust, C+C++) → menu of settings.
   function versionClick(e: MouseEvent) {
@@ -55,23 +69,35 @@
   function moreMenu(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const more = (p?.more ?? []).map((a) => ({ label: a.label, action: () => runAction(a) }));
-    const folded = level === 2 ? [p?.build, p?.test].filter((a) => !!a).map((a) => ({ label: a!.label, action: () => runAction(a!) })) : [];
+    const folded = level === 2 ? [...(build ? [{ label: build.label, action: buildSelected }] : []), ...(p?.test ? [{ label: p.test.label, action: () => runAction(p.test) }] : [])] : [];
     ui.openMenu(new MouseEvent("contextmenu", { clientX: r.right - 240, clientY: r.bottom + 8 }), [
       ...folded,
       ...more,
       ...(more.length ? [{ label: "", separator: true }] : []),
       ...runner.versions.map((s) => ({ label: `${s.label}: ${s.current ?? t("code.ver.default")}…`, action: () => chooseVersion(s) })),
-      ...runItems(),
+      ...(showConfigs ? [{ label: "", separator: true }, { label: t("code.rc.edit"), action: () => openRunConfigs(cfg ? { select: cfg.id } : {}) }] : []),
     ]);
   }
 
 </script>
 
 <div class="runbar">
-  {#if p}
+  {#if showConfigs && (p || cfg || runConfigs.list.length)}
     <div class="gcap">
-      {#if p.run}
-        <button class="gbtn icon run" title="{p.run.pre ? `${p.run.pre} → ` : ""}{p.run.cmd} (⇧F10) · {t('code.rb.runRightClick')}" onclick={() => runAction(p.run)} oncontextmenu={(e) => ui.openMenu(e, runItems())} aria-label={p.run.label}>
+      <button class="gbtn neutral cfg" class:compact={level > 0} title={t("code.rc.switchTitle")} onclick={configMenu} aria-haspopup="menu">
+        <span>{cfg?.name ?? t("code.rc.currentFile")}</span>
+        <svg width="8" height="5" viewBox="0 0 8 5"><path d="M1 1l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  {/if}
+  {#if p || cfg}
+    <div class="gcap">
+      {#if cfg}
+        <button class="gbtn icon run" title="{cfg.name} (⇧F10) · {t('code.rb.runRightClick')}" onclick={runSelected} oncontextmenu={(e) => ui.openMenu(e, configItems())} aria-label={t("common.run")}>
+          <svg class="ico" width="11" height="12" viewBox="0 0 11 12"><path d="M1.5 1.2v9.6a.6.6 0 0 0 .9.5l7.8-4.8a.6.6 0 0 0 0-1L2.4.7a.6.6 0 0 0-.9.5z" fill="currentColor"/></svg>
+        </button>
+      {:else if p?.run}
+        <button class="gbtn icon run" title="{p.run.pre ? `${p.run.pre} → ` : ""}{p.run.cmd} (⇧F10) · {t('code.rb.runRightClick')}" onclick={() => runAction(p.run)} oncontextmenu={(e) => ui.openMenu(e, configItems())} aria-label={p.run.label}>
           <svg class="ico" width="11" height="12" viewBox="0 0 11 12"><path d="M1.5 1.2v9.6a.6.6 0 0 0 .9.5l7.8-4.8a.6.6 0 0 0 0-1L2.4.7a.6.6 0 0 0-.9.5z" fill="currentColor"/></svg>
         </button>
       {/if}
@@ -92,7 +118,7 @@
       {/if}
     </div>
 
-    {#if runner.versions.length && level < 2}
+    {#if runner.versions.length && level < 2 && !cfg}
       <div class="gcap">
         <button class="gbtn neutral ver" class:compact={level === 1} title={t("code.ver.chipTitle")} onclick={versionClick}>
           <span>{runner.versions.map((s) => s.chip).join(" · ")}</span>
@@ -100,15 +126,15 @@
       </div>
     {/if}
 
-    {#if (p.build || p.test) && level < 2}
+    {#if (build || (p?.test && !cfg)) && level < 2}
       <div class="gcap">
-        {#if p.build}
-          <button class="gbtn neutral" class:icon={level === 1} title={t("code.rb.buildTitle", { label: p.build.label })} onclick={() => runAction(p.build)}>
+        {#if build}
+          <button class="gbtn neutral" class:icon={level === 1} title={t("code.rb.buildTitle", { label: build.label })} onclick={buildSelected}>
             <svg class="ico" width="13" height="13" viewBox="0 0 14 14"><path d="M8.6 1.6a3.4 3.4 0 0 0-3.9 4.6L1.4 9.5a1.4 1.4 0 0 0 2 2l3.3-3.3a3.4 3.4 0 0 0 4.6-3.9L9.4 6.2 7.8 6.1 7.7 4.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
-            {#if level === 0}{p.build.label}{/if}
+            {#if level === 0}{build.label}{/if}
           </button>
         {/if}
-        {#if p.test}
+        {#if p?.test && !cfg}
           <button class="gbtn neutral" class:icon={level === 1} title={p.test.label} onclick={() => runAction(p.test)}>
             <svg class="ico" width="13" height="13" viewBox="0 0 14 14"><path d="M5 1.5h4M6 1.5v4L2.3 11a1 1 0 0 0 .8 1.5h7.8a1 1 0 0 0 .8-1.5L8 5.5v-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             {#if level === 0}{p.test.label}{/if}
@@ -127,7 +153,7 @@
         <svg width="15" height="15" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="10" y1="2.5" x2="10" y2="13.5" stroke="currentColor" stroke-width="1.3"/></svg>
       </button>
     {/if}
-    {#if p}
+    {#if p || cfg}
       <button class="gbtn icon" title={t("code.rb.moreActions")} onclick={moreMenu} aria-label={t("code.rb.more")}>
         <svg width="14" height="4" viewBox="0 0 14 4"><circle cx="2" cy="2" r="1.5" fill="currentColor"/><circle cx="7" cy="2" r="1.5" fill="currentColor"/><circle cx="12" cy="2" r="1.5" fill="currentColor"/></svg>
       </button>
@@ -139,6 +165,10 @@
   .runbar { display: flex; align-items: center; gap: 8px; margin-left: auto; padding-left: 8px; flex-shrink: 0; }
   .ver span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ver.compact { max-width: 110px; }
+  .cfg { gap: 6px; max-width: 200px; }
+  .cfg span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cfg.compact { max-width: 120px; }
+  .cfg svg { flex-shrink: 0; color: var(--label-3); }
   /* Sits on glass: no transform or opacity animation (WebKitGTK flashes). */
   .gbtn.stop.hoststop, .gbtn.stop.hoststop::before, .gbtn.stop.hoststop svg { transition: none; }
   .gbtn.stop.hoststop:active:not(:disabled), .gbtn.stop.hoststop:hover:not(:disabled) svg { transform: none; }
