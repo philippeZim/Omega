@@ -2,6 +2,7 @@
  * "Code together": session state and protocol on top of the iroh pipe (collab.rs).
  * Host = the person whose project is shared; guests join with an invite code and need approval.
  */
+import { shellConfirm } from "../remote/shellTexts";
 import { invoke } from "@tauri-apps/api/core";
 import { onGlobalChange } from "../windowStorage";
 import { listen } from "../windowEvents";
@@ -159,7 +160,7 @@ async function approveAsking(req: JoinRequest) {
   if (askingTerminal.has(req.peer)) return;
   askingTerminal.add(req.peer);
   try {
-    const choice = await ui.choose(t("ai.collab.shell.confirmTitle", { name: req.name }), t("ai.collab.shell.confirmBody", { name: req.name }), [
+    const choice = await ui.choose(...shellConfirm(req.name), [
       { label: t("ai.collab.shell.withoutTerminal"), value: "without", primary: true },
       { label: t("ai.collab.shell.confirmOk"), value: "full", danger: true },
     ]);

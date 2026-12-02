@@ -15,7 +15,7 @@ import { closeLspDoc, notifyFilesChanged, saveLspDoc } from "./code/lsp.svelte";
 import { renameHooks } from "./code/rename.svelte";
 import { t } from "./i18n/index.svelte";
 import { onFilesChanged, watchRoot } from "./fsWatch.svelte";
-import { connect, connById, connLabel, isSshPath, onConnected, rememberFolder, ssh, sshParts } from "./remote/ssh.svelte";
+import { connect, connById, connLabel, isSshPath, onConnected, onLost, reconnectLater, rememberFolder, ssh, sshParts } from "./remote/ssh.svelte";
 import { setRunTarget, type OS } from "./platform";
 import { detectEol, fromDisk, toDisk, type Eol } from "./eol";
 import { findHeadingLine } from "./headingAnchor";
@@ -1295,6 +1295,12 @@ function connectRoot() {
   if (parts) connect(parts.id).then(syncRunTarget, () => {});
 }
 connectRoot();
+
+// A lost connection of the open project comes back by itself, as long as the project stays open.
+onLost((id) => {
+  const wanted = () => isSshPath(app.root) && sshParts(app.root)?.id === id;
+  if (wanted()) reconnectLater(id, wanted);
+});
 
 // Once the server is reachable (again), list and watch the open remote folder.
 onConnected((id) => {

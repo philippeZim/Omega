@@ -387,3 +387,98 @@ pub fn read_synctex(path: &Path, map_file: &dyn Fn(&str) -> String) -> Option<Ve
     Some(out)
 }
 
+
+/// Stops a run from outside and bounds what it keeps in memory.
+pub struct RunGuard<'a> {
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+    pub deadline: std::time::Instant,
+    pub max_output: usize,
+}
+
+/// Runs Tectonic, turning its `note:` lines (stdout) into progress. With a guard, a cancelled or
+/// overdue run is killed and ends in an `Interrupted` error.
+pub fn run_with_progress(mut c: std::process::Command, emit: &(dyn Fn(Progress) + Sync), guard: Option<&RunGuard>) -> std::io::Result<std::process::Output> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let max_output = guard.map_or(usize::MAX, |g| g.max_output);
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let child_stdout = child.stdout.take().expect("piped stdout");
+    let err_thread = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if b.len() < max_output {
+                b.extend_from_slice(&chunk[..n]);
+            }
+        }
+        b
+    });
+    let child = std::sync::Mutex::new(child);
+    let (finished, stopped) = (AtomicBool::new(false), AtomicBool::new(false));
+    let mut stdout = Vec::new();
+    let mut phase = "tex";
+    let mut downloads = 0;
+    std::thread::scope(|scope| -> std::io::Result<()> {
+    if let Some(g) = guard {
+        let (child, finished, stopped) = (&child, &finished, &stopped);
+        scope.spawn(move || {
+            while !finished.load(Ordering::SeqCst) {
+                if g.cancel.load(Ordering::SeqCst) || std::time::Instant::now() > g.deadline {
+                    stopped.store(true, Ordering::SeqCst);
+                    let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        });
+    }
+    let done = |r| {
+        finished.store(true, Ordering::SeqCst);
+        r
+    };
+    for line in std::io::BufReader::new(child_stdout).split(b'\n') {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => return done(Err(e)),
+        };
+        let text = String::from_utf8_lossy(&line);
+        let note = text.trim().strip_prefix("note: ").unwrap_or("");
+        let mut file = None;
+        if note.starts_with("generating format") {
+            phase = "format";
+        } else if let Some(f) = note.strip_prefix("downloading ") {
+            downloads += 1;
+            file = Some(f.to_string());
+            if phase != "format" && phase != "pdf" {
+                phase = "download";
+            }
+        } else if note.starts_with("Running TeX") {
+            phase = "tex";
+        } else if note.starts_with("Rerunning TeX") {
+            phase = "rerun";
+        } else if note.starts_with("Running xdvipdfmx") {
+            phase = "pdf";
+        } else if note.starts_with("Writing") {
+            phase = "write";
+        } else {
+            if stdout.len() < max_output {
+                stdout.extend_from_slice(&line);
+                stdout.push(b'\n');
+            }
+            continue;
+        }
+        emit(Progress { phase, downloads, file });
+    }
+    done(Ok(()))
+    })?;
+    let status = child.into_inner().unwrap_or_else(|e| e.into_inner()).wait()?;
+    if stopped.load(Ordering::SeqCst) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    }
+    Ok(std::process::Output { status, stdout, stderr: err_thread.join().unwrap_or_default() })
+}

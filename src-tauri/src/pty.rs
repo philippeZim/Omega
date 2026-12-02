@@ -266,12 +266,16 @@ fn apply_git_guard(cmd: &mut CommandBuilder) {
 #[allow(clippy::too_many_arguments)]
 pub async fn pty_spawn(app: AppHandle, window: tauri::WebviewWindow, id: String, cwd: Option<String>, cols: u16, rows: u16, kind: Option<String>, shell: Option<String>, command: Option<String>) -> Result<(), String> {
     // A terminal in a folder on an SSH server runs there (#314).
+    // A guest's shell of a host's project on a server runs there too, with a guest's limits (#316).
     if let Some(r) = cwd.as_deref().and_then(crate::remote::of) {
-        if kind.as_deref() != Some("guest-shell") {
-            let owner = window.label().to_string();
-            pty_kill_local(&app, &owner, &id);
-            return crate::remote::procs::pty_spawn(app, owner, id, r, cols, rows, command).await;
-        }
+        let owner = window.label().to_string();
+        pty_kill_local(&app, &owner, &id);
+        let rk = match (&command, kind.as_deref()) {
+            (Some(_), _) => crate::remote::procs::PtyKind::Command,
+            (None, Some("guest-shell")) => crate::remote::procs::PtyKind::Guest,
+            _ => crate::remote::procs::PtyKind::Shell,
+        };
+        return crate::remote::procs::pty_spawn(app, owner, id, r, cols, rows, command, rk).await;
     }
     // The same id may have been a terminal on a server before.
     crate::remote::procs::pty_kill(window.label(), &id);
@@ -478,9 +482,12 @@ fn shell_in_foreground(_: &Session) -> bool {
 
 /// Input from a Code Together guest. `target` says what the host means to reach: "task" only
 /// lands in a live Build/Run command, "shell" only in a shell granted to a guest. Never blocks.
-#[tauri::command(async)]
-pub fn pty_write_guest(app: AppHandle, window: tauri::WebviewWindow, id: String, data: String, target: String) -> Result<(), String> {
+#[tauri::command]
+pub async fn pty_write_guest(app: AppHandle, window: tauri::WebviewWindow, id: String, data: String, target: String) -> Result<(), String> {
     crate::collab::guard(&app, &window, None).map_err(|_| "pty:ended".to_string())?;
+    if let Some(r) = crate::remote::procs::pty_write_guest(window.label(), &id, data.as_bytes().to_vec(), &target, is_interactive_shell).await {
+        return r;
+    }
     let state = app.state::<PtyState>();
     let mut sessions = state.sessions.lock().unwrap();
     let s = sessions.get_mut(&crate::windows::key(window.label(), &id)).ok_or("pty:ended")?;

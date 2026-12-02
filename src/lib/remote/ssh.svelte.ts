@@ -53,6 +53,10 @@ export const ssh = $state({
   error: {} as Record<string, string>,
   /** What each connected server told about itself (OS, home folder). */
   info: {} as Record<string, RemoteInfo>,
+  /** Seconds until the next automatic reconnect of a lost connection, per connection. */
+  retry: {} as Record<string, number>,
+  /** Forwarded ports per connection (server port → local port). */
+  forwards: {} as Record<string, { remote: number; local: number }[]>,
   /** Questions from ssh (passwords, unknown host keys), oldest first. */
   prompts: [] as SshPrompt[],
   /** The manager dialog: closed, the list, the form for a connection, or the folder picker. */
@@ -100,6 +104,12 @@ export async function loadConnections() {
 }
 
 const connectedHooks = new Set<(id: string) => void>();
+const lostHooks = new Set<(id: string, error: string) => void>();
+/** Runs `fn` when a connection drops by itself (not by `disconnect`). */
+export function onLost(fn: (id: string, error: string) => void) {
+  lostHooks.add(fn);
+  return () => lostHooks.delete(fn);
+}
 /** Runs `fn` whenever a connection comes up (to reload a remote tree, watch it again …). */
 export function onConnected(fn: (id: string) => void) {
   connectedHooks.add(fn);
@@ -126,7 +136,10 @@ quiet(listen<{ id: string; state: ConnState; error?: string }>("ssh-state", ({ p
     const name = connLabel(connById(payload.id), payload.id);
     ssh.prompts = ssh.prompts.filter((p) => p.conn !== name);
   }
-  if (payload.state === "disconnected" && was === "connected" && payload.error) ui.toast(t("remote.lost", { name: connLabel(connById(payload.id), payload.id) }), "error");
+  if (payload.state === "disconnected" && was === "connected" && payload.error) {
+    ui.toast(t("remote.lost", { name: connLabel(connById(payload.id), payload.id) }), "error");
+    for (const fn of lostHooks) fn(payload.id, payload.error);
+  }
 }));
 quiet(listen<SshPrompt>("ssh-askpass", ({ payload }) => void ssh.prompts.push(payload)));
 quiet(listen("ssh-connections-changed", () => void loadConnections()));
@@ -224,4 +237,79 @@ export async function browse(id: string) {
   } catch (e) {
     ui.toast(t("remote.connectFailed", { name: connLabel(connById(id), id), error: String(e) }), "error");
   }
+}
+
+// ------------------------------------------------------------------ automatic reconnect (#316)
+
+/** Waits between attempts, in seconds; then the user reconnects by hand. */
+const RETRY_DELAYS = [3, 6, 12, 30, 60];
+const retryTimers = new Map<string, number>();
+
+/** Errors where trying again can't help (wrong password, changed host key, deleted connection). */
+const hopeless = (e: string) => /Permission denied|Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|Too many authentication failures|remote\.err\.unknown|no longer exists|No ssh program/i.test(e);
+
+/** Reconnects a lost connection a few times, while `wanted()` says it's still needed. */
+export function reconnectLater(id: string, wanted: () => boolean, attempt = 0) {
+  stopReconnect(id);
+  if (attempt >= RETRY_DELAYS.length) return;
+  let left = RETRY_DELAYS[attempt];
+  ssh.retry[id] = left;
+  const tick = () => {
+    if (!wanted() || ssh.state[id] === "connected") return stopReconnect(id);
+    if (--left > 0) {
+      ssh.retry[id] = left;
+      retryTimers.set(id, window.setTimeout(tick, 1000));
+      return;
+    }
+    delete ssh.retry[id];
+    retryTimers.delete(id);
+    connect(id).catch((e) => {
+      if (!hopeless(String(e)) && wanted()) reconnectLater(id, wanted, attempt + 1);
+    });
+  };
+  retryTimers.set(id, window.setTimeout(tick, 1000));
+}
+
+export function stopReconnect(id: string) {
+  const timer = retryTimers.get(id);
+  if (timer) clearTimeout(timer);
+  retryTimers.delete(id);
+  delete ssh.retry[id];
+}
+
+// ------------------------------------------------------------------ port forwarding (#316)
+
+export async function refreshForwards(id: string) {
+  ssh.forwards[id] = await invoke<{ remote: number; local: number }[]>("ssh_forwards", { id }).catch(() => []);
+}
+
+/** Makes the server's `port` reachable on localhost; returns the local port. */
+export async function forwardPort(id: string, port: number): Promise<number> {
+  const f = await invoke<{ remote: number; local: number }>("ssh_forward", { id, port });
+  await refreshForwards(id);
+  return f.local;
+}
+
+export async function stopForward(id: string, port: number) {
+  await invoke("ssh_unforward", { id, port }).catch(() => {});
+  await refreshForwards(id);
+}
+
+/** A web address on the server's own machine (localhost), with its port. */
+export function serverLocalPort(url: string): number | null {
+  try {
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol) || !["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].includes(u.hostname)) return null;
+    return Number(u.port || (u.protocol === "https:" ? 443 : 80));
+  } catch {
+    return null;
+  }
+}
+
+/** The same address, on this computer's forwarded port. */
+export function forwardedUrl(url: string, local: number): string {
+  const u = new URL(url);
+  u.hostname = "localhost";
+  u.port = String(local);
+  return u.toString();
 }

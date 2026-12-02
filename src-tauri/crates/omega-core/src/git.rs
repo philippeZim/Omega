@@ -382,3 +382,51 @@ pub fn parse_blame(s: &str) -> Blame {
     Blame { commits, lines: out }
 }
 
+
+/// The repository's effective hooks folder (honours `core.hooksPath`). `Ok(None)`: not a repository.
+/// `Err`: it can't be determined, e.g. a broken config, which callers must treat as unsafe.
+pub fn hooks_dir(mk: &MakeCmd, root: &str) -> Result<Option<PathBuf>, ()> {
+    let out = git_cmd(mk, root).args(["-c", "core.fsmonitor=false", "rev-parse", "--git-path", "hooks"]).output().map_err(|_| ())?;
+    if out.status.success() {
+        let dir = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+        return if dir.is_empty() { Err(()) } else { Ok(Some(Path::new(root).join(dir))) };
+    }
+    if String::from_utf8_lossy(&out.stderr).contains("not a git repository") {
+        return Ok(None);
+    }
+    Err(())
+}
+
+/// The files the repository's local config is read from: those with settings, and everything an
+/// `include.path` / `includeIf.*.path` names (also when its condition doesn't apply right now, or
+/// the file is empty). A guest who could edit one could set `core.hooksPath` or `core.sshCommand`.
+pub fn config_include_files(mk: &MakeCmd, root: &str) -> Result<Vec<PathBuf>, ()> {
+    let out = git_cmd(mk, root).args(["-c", "core.fsmonitor=false", "config", "--local", "--includes", "--list", "--show-origin", "-z"]).output().map_err(|_| ())?;
+    if !out.status.success() {
+        return Err(());
+    }
+    Ok(parse_config_includes(Path::new(root), &String::from_utf8_lossy(&out.stdout), std::env::var_os("HOME").map(PathBuf::from)))
+}
+
+/// `git config --list --show-origin -z`: `file:<path>` NUL `<key>` LF `<value>` NUL, and so on.
+pub fn parse_config_includes(root: &Path, text: &str, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut parts = text.split('\0');
+    while let (Some(origin), Some(entry)) = (parts.next(), parts.next()) {
+        let Some(origin) = origin.strip_prefix("file:") else { continue };
+        let file = root.join(origin);
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        let key = key.to_ascii_lowercase();
+        if !value.is_empty() && (key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"))) {
+            let named = match (value.strip_prefix("~/"), &home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => file.parent().unwrap_or(root).join(value),
+            };
+            files.push(named);
+        }
+        files.push(file);
+    }
+    files.sort();
+    files.dedup();
+    files
+}
