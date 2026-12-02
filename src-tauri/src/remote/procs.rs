@@ -208,7 +208,7 @@ pub async fn run(r: Remote, cmd: String, args: Vec<String>, killable: Option<(Ap
 
 /// Where a program is on the server's PATH (as a remote path), or None.
 pub async fn which(r: &Remote, cmd: &str) -> Result<Option<String>, String> {
-    let found: Option<String> = r.call(Op::Which { cmd: cmd.into() }).await?;
+    let found: Option<String> = r.call(Op::Which { cmd: strip(&r.conn, cmd) }).await?;
     Ok(found.map(|p| r.local(&p)))
 }
 
@@ -311,4 +311,30 @@ pub async fn work_dir(owner: &str, r: &Remote, hash: &str, part: &str) -> Result
     let dir = format!("{}/.omega-server/work/{}/{hash}/{part}", home.trim_end_matches('/'), owner.replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-', "_"));
     r.call::<()>(Op::CreateDir { root: None, path: dir.clone() }).await?;
     Ok(r.local(&dir))
+}
+
+/// Omega's tools folder on the server, `~/.omega-server/tools`, as a remote path.
+pub async fn tools_dir(r: &Remote) -> Result<String, String> {
+    let c = conn::get(&r.conn)?;
+    let home = super::of(&c.info().home).map(|h| h.path).unwrap_or_else(|| "/".into());
+    let dir = format!("{}/.omega-server/tools", home.trim_end_matches('/'));
+    r.call::<()>(Op::CreateDir { root: None, path: dir.clone() }).await?;
+    Ok(r.local(&dir))
+}
+
+/// Compiles a LaTeX document on its server; the PDF and the files of messages are remote paths.
+pub async fn latex(r: Remote, content: String) -> Result<omega_core::latex::CompileResult, String> {
+    let c = conn::get(&r.conn)?;
+    // The first run fetches the LaTeX format and packages, which can take minutes.
+    let v = c.request(Op::LatexCompile { path: r.path.clone(), content }, std::time::Duration::from_secs(900)).await?;
+    let mut res: omega_core::latex::CompileResult = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let map = |p: &str| if p.is_empty() { String::new() } else { r.local(p) };
+    res.pdf = res.pdf.as_deref().map(map);
+    for d in &mut res.diagnostics {
+        d.file = map(&d.file);
+    }
+    for b in &mut res.sync {
+        b.file = map(&b.file);
+    }
+    Ok(res)
 }

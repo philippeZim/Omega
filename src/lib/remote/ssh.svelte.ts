@@ -131,8 +131,11 @@ quiet(listen<{ id: string; state: ConnState; error?: string }>("ssh-state", ({ p
 quiet(listen<SshPrompt>("ssh-askpass", ({ payload }) => void ssh.prompts.push(payload)));
 quiet(listen("ssh-connections-changed", () => void loadConnections()));
 
-void loadConnections();
-quiet(Promise.resolve(invoke<string[]>("ssh_connected")).then((ids) => ids?.forEach((id) => (ssh.state[id] = "connected"))));
+// After the importing modules are set up (they may still be initialising when this runs).
+setTimeout(() => {
+  void loadConnections();
+  quiet(Promise.resolve(invoke<string[]>("ssh_connected")).then((ids) => ids?.forEach((id) => (ssh.state[id] = "connected"))));
+}, 0);
 
 export function answerPrompt(req: number, answer: string | null) {
   ssh.prompts = ssh.prompts.filter((p) => p.req !== req);

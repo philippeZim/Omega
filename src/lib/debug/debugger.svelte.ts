@@ -1,5 +1,4 @@
 /** Debug controller: drives DAP sessions and keeps the shared store in sync. */
-import { isSshPath } from "../remote/ssh.svelte";
 import { backendErrorText } from "../backendError";
 import { DapSession } from "./dap";
 import { planFor, type Plan } from "./adapters";
@@ -11,7 +10,8 @@ import { ui } from "../ui.svelte";
 import * as ed from "../editor";
 import { invoke } from "@tauri-apps/api/core";
 import { runCommand, shellQuote } from "../terminal.svelte";
-import { hasUnquotable, IS_WIN } from "../platform";
+import { hasUnquotable, runWin } from "../platform";
+import { serverPaths, sshParts } from "../remote/ssh.svelte";
 import { showView } from "../layout.svelte";
 import { normPath } from "../api";
 import { t, i18n, type Key } from "../i18n/index.svelte";
@@ -102,7 +102,7 @@ async function sendBreakpoints(s: DapSession, path: string) {
   const list = dbg.breakpoints[path] ?? [];
   try {
     const r = await s.request("setBreakpoints", {
-      source: { path: IS_WIN ? toAdapter(path).replace(/\//g, "\\") : toAdapter(path), name: toAdapter(path).split("/").pop() },
+      source: { path: runWin() ? serverPaths(toAdapter(path)).replace(/\//g, "\\") : toAdapter(path), name: toAdapter(path).split("/").pop() },
       breakpoints: list.map((b) => ({ line: b.line, condition: b.condition || undefined })),
       lines: list.map((b) => b.line),
     });
@@ -150,8 +150,6 @@ export async function startDebugging() {
   if (r) return r.start();
   const tab = activeTab();
   if (!tab?.path) return ui.toast(t("code.dbg.saveFirst"), "error");
-  // Debugging on an SSH server comes later (#315).
-  if (isSshPath(tab.path)) return ui.toast(t("remote.unsupported"), "error");
   quiet = false;
   await startFile(tab.path, "", false);
 }
@@ -234,6 +232,8 @@ async function runStart(gen: number, file: string, actor: string, byGuest: boole
       const port = await invoke<number>("proc_spawn_tcp", { id: serverId, cmd: plan.adapter.cmd, args: plan.adapter.args, cwd: plan.cwd, env: plan.adapter.env ?? null });
       if (stale()) return abandon();
       tcpPort = port;
+      // An adapter on an SSH server: the port is the server's, and so are its paths (#315).
+      s.conn = sshParts(plan.cwd)?.id ?? null;
       await s.connect(port);
     } else {
       tcpPort = plan.adapter.port;
@@ -448,7 +448,7 @@ async function onReverse(s: DapSession, req: Json): Promise<Json> {
     const argv = (a.args as string[]).map(shellQuote).join(" ");
     if (hasUnquotable(argv)) throw new Error(t("code.rb.unsafeName"));
     let cmd: string;
-    if (IS_WIN) {
+    if (runWin()) {
       // cmd.exe: `set "K=V"` (an empty value unsets the variable).
       cmd = [...entries.map(([k, v]) => `set "${k}=${v === null ? "" : String(v)}"`), argv].join(" && ");
     } else {
@@ -463,6 +463,7 @@ async function onReverse(s: DapSession, req: Json): Promise<Json> {
     if (!tcpPort) throw new Error("startDebugging without a TCP adapter");
     const child = newSession(a.configuration?.name ?? "child");
     child.parent = s;
+    child.conn = s.conn;
     await child.connect(tcpPort);
     if (!isOpen(s) || !isOpen(child)) {
       child.kill();

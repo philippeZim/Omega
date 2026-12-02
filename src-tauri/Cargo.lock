@@ -3912,6 +3912,7 @@ name = "omega-core"
 version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "globset",
  "ignore",
  "libc",

@@ -6,7 +6,8 @@ import { onRpc } from "../rpc";
 import { t, type Key } from "../i18n/index.svelte";
 import { ui } from "../ui.svelte";
 import { fsApi, dirname, joinPath, isRoot } from "../api";
-import { IS_WIN, OS, platform, exe } from "../platform";
+import { IS_WIN, OS, platform, exe, runTarget } from "../platform";
+import { isSshPath } from "../remote/ssh.svelte";
 import { ensureTools, mojoInstallHint, withInstallProgress, serverProgressId, type ToolId } from "../tools.svelte";
 import { metalsPausedBy, onGuestChange, resumeTool, toolChangeCount, toolPausedBy, type PausedTool } from "../collab/guestChanges";
 import type { LangInfo } from "./languages";
@@ -27,17 +28,35 @@ export const lspState = $state({
 /** pending: still deciding; project: the project's server; shadow: a private copy; none: no server. */
 export type LspRoute = "pending" | "project" | "shadow" | "none";
 
-/** file URI for a path ("/a/b" → file:///a/b, "C:/a" → file:///c%3A/a like VS Code). */
+/** file URI for a path ("/a/b" → file:///a/b, "C:/a" → file:///c%3A/a like VS Code). A file on an
+ *  SSH server gets `omega-ssh://<id>/…`, which its server's messages translate (`sshUris`, #315). */
 export const fileUri = (path: string) => {
-  const win = /^[A-Za-z]:\//.test(path);
-  const p = win ? "/" + path[0].toLowerCase() + path.slice(1) : path;
-  return "file://" + p.split("/").map(encodeURIComponent).join("/");
+  const ssh = /^ssh:\/\/([A-Za-z0-9_-]+)(\/.*)?$/.exec(path);
+  if (ssh) path = ssh[2] || "/";
+  const win = /^\/?[A-Za-z]:(\/|$)/.test(path);
+  const p = win ? "/" + path.replace(/^\//, "")[0].toLowerCase() + path.replace(/^\//, "").slice(1) : path;
+  return (ssh ? `omega-ssh://${ssh[1]}` : "file://") + p.split("/").map(encodeURIComponent).join("/");
 };
 export const uriPath = (uri: string) => {
-  const p = decodeURIComponent(uri.replace(/^file:\/\//, ""));
+  const ssh = /^omega-ssh:\/\/([A-Za-z0-9_-]+)(\/.*)?$/.exec(uri);
+  const p = decodeURIComponent(ssh ? ssh[2] || "/" : uri.replace(/^file:\/\//, ""));
   // file:///c:/x → C:/x
-  return /^\/[A-Za-z]:/.test(p) ? p[1].toUpperCase() + p.slice(2) : p;
+  const local = /^\/[A-Za-z]:/.test(p) ? p[1].toUpperCase() + p.slice(2) : p;
+  return ssh ? `ssh://${ssh[1]}${local.startsWith("/") ? "" : "/"}${local}` : local;
 };
+
+/**
+ * A language server on an SSH server knows its files as file:///…; Omega as omega-ssh://<id>/…
+ * (`fileUri`). Outgoing messages get the server's form, incoming ones Omega's. Plain paths
+ * (`rootPath`, settings) become server paths.
+ */
+export function sshUris(conn: string) {
+  const ours = `omega-ssh://${conn}/`;
+  return {
+    out: (text: string) => text.split(ours).join("file:///").replace(new RegExp(`ssh://${conn}/(?=[A-Za-z]:)`, "g"), "").replace(new RegExp(`ssh://${conn}(?=/)`, "g"), ""),
+    in: (text: string) => text.split("file:///").join(ours).split("file:\\/\\/\\/").join(ours),
+  };
+}
 
 /**
  * The part of a server's stderr tail worth showing in a toast: the last line that looks like an
@@ -109,10 +128,16 @@ export class LspClient {
   /** uri -> live text of a document kept open for Code Together guests (see `feed`). */
   private feeds = new Map<string, () => string>();
 
+  /** Translates paths for a server running on an SSH server (#315). */
+  private uris: { out: (t: string) => string; in: (t: string) => string } | null = null;
+
   constructor(readonly kind: ServerKind, readonly root: string, cmd: string, args: string[], readonly initOptions?: Json) {
     this.id = `lsp-${kind}-${Math.random().toString(36).slice(2, 8)}`;
     const tail: string[] = [];
+    const conn = /^ssh:\/\/([A-Za-z0-9_-]+)/.exec(root)?.[1];
+    this.uris = conn ? sshUris(conn) : null;
     onRpc(this.id, {
+      inbound: this.uris?.in,
       message: (m) => this.handle(m),
       stderr: (line) => {
         tail.push(line);
@@ -219,7 +244,8 @@ export class LspClient {
   }
 
   private send(msg: Json) {
-    return invoke("proc_send", { id: this.id, msg: JSON.stringify({ jsonrpc: "2.0", ...msg }) });
+    const text = JSON.stringify({ jsonrpc: "2.0", ...msg });
+    return invoke("proc_send", { id: this.id, msg: this.uris ? this.uris.out(text) : text });
   }
 
   request<T = Json>(method: string, params: Json, timeoutMs = 15000): Promise<T> {
@@ -544,10 +570,23 @@ interface JdtlsRuntime {
   current: boolean;
 }
 
-let toolsDirCache: string | null = null;
+/** Omega's tools folder where the project runs: here, or `~/.omega-server/tools` on its SSH server (#315). */
+const toolsDirs = new Map<string, Promise<string>>();
 export async function toolsDir() {
-  return (toolsDirCache ??= await invoke<string>("tools_dir"));
+  const key = runTarget.tmp ?? "";
+  let p = toolsDirs.get(key);
+  if (!p) {
+    p = invoke<string>("tools_dir");
+    p.catch(() => toolsDirs.delete(key));
+    toolsDirs.set(key, p);
+  }
+  return p;
 }
+
+/** The program each language server needs, for the hint on an SSH server where Omega can't install it. */
+const SERVER_PROGRAM: Partial<Record<ServerKind, string>> = { clangd: "clangd", java: "jdtls", scala: "metals", ocaml: "ocamllsp", mojo: "mojo-lsp-server", go: "gopls" };
+/** What Omega installs on an SSH server itself (npm or rustup there). */
+const REMOTE_INSTALLABLE = new Set<ServerKind>(["python", "typescript", "rust"]);
 
 /** java-debug plugin jars (loaded into jdtls as bundles to enable Java debugging). */
 export async function javaDebugBundles(): Promise<string[]> {
@@ -819,6 +858,10 @@ export async function clientFor(
         if (old) lspState.message[key] = old;
       }
       const name = INSTALLABLE[kind];
+      if (isSshPath(root) && !REMOTE_INSTALLABLE.has(kind)) {
+        lspState.message[key] = t("remote.serverMissing", { name: SERVER_PROGRAM[kind] ?? kind, server: runTarget.name });
+        return null;
+      }
       if (kind === "ocaml" && !name) lspState.message[key] = t("tools.ocamlWindows");
       if (kind === "mojo") {
         // Windows, an old glibc, an Intel Mac: an install could only fail, so there is no prompt.
