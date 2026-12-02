@@ -12,6 +12,7 @@ import { t } from "../i18n/index.svelte";
 import { ensureTools } from "../tools.svelte";
 import { cd, hasUnquotable, q } from "../platform";
 import { blockedAsGuest, keptOutOfSession } from "../collab/guard";
+import { runConfigs, selectedConfig, loadRunConfigs, problem, runCommandOf, absIn, type RunConfig } from "./runConfigs.svelte";
 
 export const runner = $state({
   project: null as Project | null,
@@ -56,108 +57,72 @@ export async function refreshProject() {
   }
   const p = await detectProject(activeTab()?.path ?? null, app.root);
   if (s !== seq) return;
-  runner.project = p && withCustomRun(p, activeTab()?.path ?? null);
+  runner.project = p;
+  if (runConfigs.root !== app.root) await loadRunConfigs(app.root);
   const v = await versionSettings(p);
   if (s === seq) runner.versions = v;
 }
 
-// ------------------------------------------------------------------ custom run command (#320)
-
-/**
- * What the user set instead of the detected Run: the command and, unless `build` is undefined
- * (stored before #320: only the command was set), the build step before it; "" = none.
- */
-interface RunOverride {
-  build?: string;
-  run: string;
-}
-
-/** A lone file keeps its own command: one per folder would also replace how its neighbours run. */
-const runKey = (p: Project, file: string | null) => `runCmd:${p.kind === "file" && file ? file : p.root}`;
-
-function readOverride(key: string): RunOverride | null {
-  let raw: string | null = null;
-  try {
-    raw = localStorage.getItem(key);
-  } catch {}
-  if (!raw) return null;
-  try {
-    const o = JSON.parse(raw);
-    if (o && typeof o.run === "string" && typeof o.build === "string") return { build: o.build, run: o.run };
-  } catch {}
-  return { run: raw };
-}
+// ------------------------------------------------------------------ run configurations (#321)
 
 const hasPlaceholder = (c: string | undefined) => !!c && /\{(file|out)\}/.test(c);
 
-/** Replaces the detected run action with the user's command, keeping the original for "reset". */
-function withCustomRun(p: Project, file: string | null): Project {
-  // A lone file without a path has no key of its own, and an isolated one doesn't take the folder's.
-  const o = p.isolated || (p.kind === "file" && !file) ? null : readOverride(runKey(p, file));
-  if (!o) return p;
-  const keepBuild = o.build === undefined;
-  const pre = keepBuild ? p.run?.pre : o.build!.trim() || undefined;
-  return {
-    ...p,
-    defaultRun: p.run,
-    run: {
-      id: "run",
-      label: t("common.run"),
-      cmd: o.run,
-      pre,
-      // CMake configure belongs to the build step: without one, nothing is built.
-      setup: pre ? p.run?.setup : undefined,
-      prepare: p.run?.prepare,
-      out: p.run?.out,
-      shortcut: p.run?.shortcut ?? "Shift+F10",
-      usesFile: hasPlaceholder(o.run) || hasPlaceholder(pre) || (keepBuild && !!pre && !!p.run?.usesFile),
-    },
-  };
+/** The configuration Run, Build and Debug act on; null = Current file (and always for a guest). */
+export const activeConfig = (): RunConfig | null => (runnerRemote.project ? null : selectedConfig());
+
+/** Run: the selected configuration, else the current file's detected Run. */
+export async function runSelected() {
+  const c = activeConfig();
+  if (!c) return runAction(runner.project?.run);
+  const root = runConfigs.root;
+  if (!root) return;
+  const missing = problem(c);
+  if (missing) return ui.toast(t(missing), "error");
+  const how = await runCommandOf(c, root);
+  if ("viaDebugger" in how) return runConfigHooks.startJvm?.(c);
+  const p: Project = { kind: "file", root, label: c.name, run: null, build: null, test: null, more: [], needs: [] };
+  await launch({ id: "run", label: t("common.run"), cmd: how.cmd, pre: c.build.trim() || undefined, needs: how.needs, cwd: absIn(root, c.cwd) }, p, () => activeTab()?.path);
 }
 
-/** A command as the dialog shows it: the open file and the program built from it as placeholders. */
-export function asTemplate(cmd: string | undefined, file: string | null, out: string | undefined): string {
-  if (!cmd) return "";
-  let s = cmd;
-  if (out) s = s.replaceAll(q(out), "{out}");
-  if (file) s = s.replaceAll(q(file), "{file}");
-  return s;
+/** Build: the selected configuration's build command, else the detected Build. */
+export async function buildSelected() {
+  const c = activeConfig();
+  if (!c?.build.trim() || !runConfigs.root) return runAction(runner.project?.build);
+  const p: Project = { kind: "file", root: runConfigs.root, label: c.name, run: null, build: null, test: null, more: [], needs: [] };
+  await launch({ id: "build", label: t("code.act.build"), cmd: c.build.trim() }, p, () => activeTab()?.path);
 }
 
-export async function editRunCommand() {
-  const p = runner.project;
-  if (!p) return;
-  // A guest's project is the host's: a command stored here would never run.
-  if (runnerRemote.project) return ui.toast(t("code.rb.runCmdOnHost"));
-  // It would be stored for the folder and replace how the project's own files run.
-  if (p.isolated) return ui.toast(t("code.lang.noCustomRun"));
-  const file = activeTab()?.path ?? null;
-  if (p.kind === "file" && !file) return;
-  const out = p.run?.out ?? p.defaultRun?.out;
-  const tpl = (c: string | undefined) => asTemplate(c, file, out);
-  const v = await ui.form(t("code.rb.runCmdTitle"), t(out ? "code.rb.runCmdHintOut" : "code.rb.runCmdHint"), [
-    { label: t("code.rb.buildField"), value: tpl(p.run?.pre), placeholder: t("code.rb.buildPlaceholder") },
-    { label: t("code.rb.runField"), value: tpl(p.run?.cmd), placeholder: t("code.rb.runCmdPlaceholder") },
-  ]);
-  if (!v) return;
-  const [build, run] = v;
-  if (!run) return;
-  const def = p.defaultRun !== undefined ? p.defaultRun : p.run;
-  const key = runKey(p, file);
-  try {
-    if (build === tpl(def?.pre) && run === tpl(def?.cmd)) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify({ build, run } satisfies RunOverride));
-  } catch {}
-  await refreshProject();
-}
+/** Whether there is anything to build: the configuration's command, or the detected Build. */
+export const canBuild = () => {
+  const c = activeConfig();
+  return c ? !!c.build.trim() || !!runner.project?.build : !!runner.project?.build;
+};
 
-export async function resetRunCommand() {
-  const p = runner.project;
-  if (!p) return;
-  try {
-    localStorage.removeItem(runKey(p, activeTab()?.path ?? null));
-  } catch {}
-  await refreshProject();
+/** Set by the debugger: Java and Scala configurations run through it, without breakpoints. */
+export const runConfigHooks = { startJvm: null as ((c: RunConfig) => void) | null };
+
+/**
+ * Runs a configuration's build command in the Build tab before debugging, after saving.
+ * True when it succeeded (or there is none), false when it failed, was stopped or refused.
+ */
+export async function buildForDebug(c: RunConfig, root: string): Promise<boolean> {
+  const build = c.build.trim();
+  if (!build) return true;
+  await saveAll();
+  let cmd = build;
+  if (cmd.includes("{file}")) {
+    const file = activeTab()?.path;
+    if (!file) {
+      ui.toast(t("code.rb.noFileOpen"), "error");
+      return false;
+    }
+    cmd = cmd.replaceAll("{file}", () => q(file));
+  }
+  if (hasUnquotable(cmd)) {
+    ui.toast(t("code.rb.unsafeName"), "error");
+    return false;
+  }
+  return new Promise((resolve) => runTask("build", cmd, root, t("code.act.build"), { focus: false, onExit: (code) => resolve(code === 0) }));
 }
 
 // ------------------------------------------------------------------ language versions
@@ -230,7 +195,7 @@ export const fileDependent = (a: Action) => !!a.usesFile || hasPlaceholder(a.cmd
 /** Code Together host: the project as seen from `file`, without looking at the host's active tab. */
 export async function projectFor(file: string | null, workspace: string | null) {
   const p = await detectProject(file, workspace);
-  return p && withCustomRun(p, file);
+  return p;
 }
 
 /** Code Together host: saves like Run does. False if the text of `file` didn't reach the disk. */
@@ -291,15 +256,17 @@ async function launch(a: Action, p: Project, activeFile: () => string | null | u
     return ui.toast(t("code.lang.copyFailed", { error: e instanceof Error ? e.message : String(e) }), "error");
   }
   const title = `${p.label}: ${a.label.replace("…", "")}`;
+  // A configuration's program may start in another folder; its build always runs in the project.
+  const cwd = a.cwd ?? p.root;
   const view = allowed ? { focus: false, background: true } : {};
   if (pre) {
     // Build in the Build tab; the program only starts (in the Run tab) when that succeeded.
     cancelTask("run");
-    runTask("build", pre, p.root, t("code.act.build"), { ...view, onExit: (code) => code === 0 && runTask("run", cmd, p.root, title, view) });
+    runTask("build", pre, p.root, t("code.act.build"), { ...view, onExit: (code) => code === 0 && runTask("run", cmd, cwd, title, view) });
   } else if (BUILD_ACTIONS.has(a.id)) runTask("build", cmd, p.root, a.id === "build" ? t("code.act.build") : title, view);
   else if (packageAction(p.kind, a.id)) runCommand(cmd, p.root, title, !allowed, { packageTask: true, ...(allowed ? { background: true } : {}) });
-  else if (allowed) runCommand(cmd, p.root, title, false, { background: true });
-  else runCommand(cmd, p.root, title);
+  else if (allowed) runCommand(cmd, cwd, title, false, { background: true });
+  else runCommand(cmd, cwd, title);
   // Dependency changes may alter the project (e.g. new scripts).
   if (a.ask) setTimeout(refreshProject, 3000);
 }

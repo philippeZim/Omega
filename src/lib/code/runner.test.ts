@@ -14,7 +14,7 @@ const h = vi.hoisted(() => ({
   detect: null as ((file: string | null) => Project) | null,
 }));
 
-vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn(), prompt: vi.fn(), form: vi.fn() } }));
+vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn(), prompt: vi.fn() } }));
 vi.mock("../tools.svelte", () => ({ ensureTools: () => h.ensure() }));
 vi.mock("./versions", () => ({ versionSettings: async () => [] }));
 vi.mock("../fsWatch.svelte", () => ({ onFilesChanged: (fn: (files: string[]) => void) => h.listeners.push(fn) }));
@@ -41,7 +41,8 @@ vi.mock("./projects", () => ({
   },
 }));
 
-const { runner, refreshProject, runAction, createProject, chooseVersion, editRunCommand, resetRunCommand } = await import("./runner.svelte");
+const { runner, refreshProject, runAction, createProject, chooseVersion, runSelected, buildSelected, buildForDebug } = await import("./runner.svelte");
+const rc = await import("./runConfigs.svelte");
 const { TEMPLATES } = await import("./projects");
 const { ui } = await import("../ui.svelte");
 
@@ -197,18 +198,16 @@ test("only actions tied to a file count as file-dependent", async () => {
   expect(fileDependent({ id: "build", label: "b", cmd: "cargo build" })).toBe(false);
 });
 
-test("a guest's Edit Run command stores nothing and says where it is set", async () => {
-  const { editRunCommand, runnerRemote } = await import("./runner.svelte");
-  const { ui } = await import("../ui.svelte");
-  const set = vi.spyOn(Storage.prototype, "setItem");
-  runner.project = { kind: "cmake", root: "collab:", label: "x", run: { id: "run", label: "Run", cmd: "on host" }, build: null, test: null, more: [], needs: [] };
-  runnerRemote.project = () => runner.project;
-  await editRunCommand();
+test("a guest runs the host's project, never a configuration of its own", async () => {
+  const { runnerRemote, activeConfig } = await import("./runner.svelte");
+  rc.runConfigs.list = [{ ...rc.blankConfig("command", "x"), id: "x", command: "echo x" }];
+  rc.runConfigs.selected = "x";
+  runnerRemote.project = () => null;
+  expect(activeConfig()).toBeNull();
   runnerRemote.project = null;
-  expect(ui.form).not.toHaveBeenCalled();
-  expect(set).not.toHaveBeenCalled();
-  expect(ui.toast).toHaveBeenCalled();
-  set.mockRestore();
+  expect(activeConfig()?.id).toBe("x");
+  rc.runConfigs.selected = "";
+  rc.runConfigs.list = [];
 });
 
 test("New Project stays closed during a guest session", async () => {
@@ -376,80 +375,64 @@ test("a large file: file-bound Run says why, project Run works without saving it
   }
 });
 
-
-describe("custom run command with a build step (#320)", () => {
-  /** A lone C++ file, as projects.ts detects it. */
-  const cppFile = (file: string | null): Project => {
-    const out = `/tmp/omega-${file?.replace(/^.*\/|\.cpp$/g, "")}`;
-    const run: Action = { id: "run", label: "Run", cmd: out, pre: `g++ -g -Wall ${file} -o ${out}`, out, usesFile: true };
-    return { kind: "file", root: "/p", label: "File", run, build: { id: "build", label: "Build", cmd: run.pre! }, test: null, more: [], needs: [] };
+describe("run configurations (#321)", () => {
+  const add = (c: Partial<import("./runConfigs.svelte").RunConfig>) => {
+    const cfg = { ...rc.blankConfig("command", "cfg"), id: "c1", ...c };
+    rc.runConfigs.root = "/p";
+    rc.runConfigs.list = [cfg];
+    rc.runConfigs.selected = cfg.id;
+    return cfg;
   };
-  const open = (path: string) => (h.tabs = [{ id: path, path, dirty: false, active: true } as never]);
-  beforeEach(() => {
-    localStorage.clear();
-    h.detect = cppFile;
-    vi.mocked(ui.form).mockReset();
-    open("/p/main.cpp");
+  afterEach(() => {
+    rc.runConfigs.list = [];
+    rc.runConfigs.selected = "";
   });
-  afterEach(() => (h.detect = null));
 
-  test("the dialog shows build and run with placeholders, and both can be changed", async () => {
+  test("Run starts the selected configuration: build first, then the command in its folder with its environment", async () => {
     await refreshProject();
-    vi.mocked(ui.form).mockResolvedValueOnce(["g++ -O2 {file} -o {out} -lpthread", "{out} --fast"]);
-    await editRunCommand();
-    expect(vi.mocked(ui.form).mock.calls[0][2].map((f) => f.value)).toEqual(["g++ -g -Wall {file} -o {out}", "{out}"]);
-    expect(runner.project?.run).toMatchObject({ pre: "g++ -O2 {file} -o {out} -lpthread", cmd: "{out} --fast" });
-    await runAction(runner.project?.run);
-    const [slot, pre, , , opts] = h.runTask.mock.calls[0];
-    expect([slot, pre]).toEqual(["build", "g++ -O2 /p/main.cpp -o /tmp/omega-main -lpthread"]);
+    add({ command: "./app --fast", build: "make -j", cwd: "out", env: { MODE: "dev x" } });
+    await runSelected();
+    const [slot, pre, cwd, , opts] = h.runTask.mock.calls[0];
+    expect([slot, pre, cwd]).toEqual(["build", "make -j", "/p"]);
     opts.onExit(0);
-    expect(h.runTask.mock.calls[1].slice(0, 2)).toEqual(["run", "/tmp/omega-main --fast"]);
+    expect(h.runTask.mock.calls[1].slice(0, 3)).toEqual(["run", "export MODE='dev x'; ./app --fast", "/p/out"]);
   });
 
-  test("it belongs to that file: another file in the folder keeps its own Run", async () => {
+  test("a native program runs from the project folder; Current file runs the detected Run", async () => {
     await refreshProject();
-    vi.mocked(ui.form).mockResolvedValueOnce(["g++ {file} -o {out}", "{out} x"]);
-    await editRunCommand();
-    open("/p/other.cpp");
-    await refreshProject();
-    expect(runner.project?.defaultRun).toBeUndefined();
-    expect(runner.project?.run?.cmd).toBe("/tmp/omega-other");
+    add({ type: "native", target: "build/my app", args: "1 2" });
+    await runSelected();
+    expect(h.runCommand.mock.calls[0][0]).toBe("'./build/my app' 1 2");
+    rc.runConfigs.selected = "";
+    await runSelected();
+    expect(h.runTask.mock.calls.at(-1)?.[1]).toBe("cmake --build build");
   });
 
-  test("an empty build step runs the command alone", async () => {
+  test("Build uses the configuration's build command, or the detected one when it has none", async () => {
     await refreshProject();
-    vi.mocked(ui.form).mockResolvedValueOnce(["", "make run"]);
-    await editRunCommand();
-    await runAction(runner.project?.run);
-    expect(h.runTask).not.toHaveBeenCalled();
-    expect(h.runCommand.mock.calls[0][0]).toBe("make run");
+    add({ command: "x", build: "make" });
+    await buildSelected();
+    expect(h.runTask.mock.calls[0].slice(0, 2)).toEqual(["build", "make"]);
+    add({ command: "x", build: "" });
+    await buildSelected();
+    expect(h.runTask.mock.calls[1].slice(0, 2)).toEqual(["build", "cmake --build build"]);
   });
 
-  test("entering the default again stores nothing, and reset removes a command", async () => {
+  test("an incomplete configuration says what's missing and starts nothing", async () => {
     await refreshProject();
-    vi.mocked(ui.form).mockResolvedValueOnce(["g++ -g -Wall {file} -o {out}", "{out}"]);
-    await editRunCommand();
-    expect(localStorage.length).toBe(0);
-    vi.mocked(ui.form).mockResolvedValueOnce(["", "./a"]);
-    await editRunCommand();
-    expect(runner.project?.run?.cmd).toBe("./a");
-    await resetRunCommand();
-    expect(runner.project?.run?.cmd).toBe("/tmp/omega-main");
-    expect(localStorage.length).toBe(0);
+    vi.mocked(ui.toast).mockClear();
+    add({ type: "python", target: "" });
+    await runSelected();
+    expect(ui.toast).toHaveBeenCalledWith("Enter what to run.", "error");
+    expect(h.runCommand).not.toHaveBeenCalled();
   });
 
-  test("a command stored before #320 replaces only the run part, the build stays", async () => {
-    h.detect = null;
-    localStorage.setItem("runCmd:/p", "./build/app --flag");
-    await refreshProject();
-    expect(runner.project?.run).toMatchObject({ cmd: "./build/app --flag", pre: "cmake --build build" });
-  });
-
-  test("a project's command is stored for the project, whatever file is open", async () => {
-    h.detect = null;
-    await refreshProject();
-    vi.mocked(ui.form).mockResolvedValueOnce(["cmake --build build --target app", "./build/app 1"]);
-    await editRunCommand();
-    expect(JSON.parse(localStorage.getItem("runCmd:/p")!)).toEqual({ build: "cmake --build build --target app", run: "./build/app 1" });
+  test("the build before debugging reports whether it succeeded", async () => {
+    const c = add({ command: "x", build: "make" });
+    const ok = buildForDebug(c, "/p");
+    await vi.waitFor(() => expect(h.runTask).toHaveBeenCalled());
+    h.runTask.mock.calls[0][4].onExit(2);
+    expect(await ok).toBe(false);
+    expect(await buildForDebug({ ...c, build: "" }, "/p")).toBe(true);
   });
 });

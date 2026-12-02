@@ -95,6 +95,20 @@ export const runRel = (rel: string) => q(`./${rel}`);
 export const unlessExists = (file: string, cmd: string) =>
   runWin() ? `(if not exist ${q(`./${file}`)} (${cmd}))` : `{ [ -e ${q(file)} ] || ${cmd}; }`;
 
+/** A name that can be an environment variable in every shell. */
+export const validEnvName = (k: string) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k);
+
+/**
+ * `cmd` with environment variables set for the whole command line (also after `&&`). On Windows a
+ * value cmd.exe can't be given safely becomes the `q` marker, so the command is refused.
+ */
+export function withEnv(env: Record<string, string>, cmd: string): string {
+  const entries = Object.entries(env).filter(([k]) => validEnvName(k));
+  if (!entries.length) return cmd;
+  if (runWin()) return `${entries.map(([k, v]) => (hasControl(v) || /[%"]/.test(v) ? UNQUOTABLE : `set "${k}=${v}"`)).join(" && ")} && ${cmd}`;
+  return `export ${entries.map(([k, v]) => `${k}=${q(v)}`).join(" ")}; ${cmd}`;
+}
+
 /** Deletes a folder recursively. */
 export const rmrf = (dir: string) => (runWin() ? `rmdir /s /q ${q(`./${dir}`)}` : `rm -rf ${q(dir)}`);
 
