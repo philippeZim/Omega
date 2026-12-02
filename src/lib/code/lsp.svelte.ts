@@ -495,6 +495,32 @@ export function notifyFilesChanged(paths: string[]) {
   }
 }
 
+/** Files checked for existence per batch; past that a change is reported as a plain change. */
+const MAX_CREATED_CHECKS = 500;
+
+/**
+ * The LSP change types for a batch of the file watcher (#318): a file in a folder whose listing
+ * changed was created (1) or deleted (3), as `exists` says; any other one was changed (2).
+ */
+export async function watchedChanges(files: string[], dirs: string[], exists: (p: string) => Promise<boolean>): Promise<{ path: string; type: 1 | 2 | 3 }[]> {
+  const changedDirs = new Set(dirs);
+  const structural = files.filter((f) => changedDirs.has(dirname(f))).slice(0, MAX_CREATED_CHECKS);
+  const there = new Map(await Promise.all(structural.map(async (f) => [f, await exists(f).catch(() => true)] as const)));
+  return files.map((path) => ({ path, type: there.has(path) ? (there.get(path) ? 1 : 3) : 2 }));
+}
+
+/** Files changed on disk outside an editor (terminal, git, another program): servers re-read them (#318). */
+export async function watchedFilesChanged(files: string[], dirs: string[]) {
+  const roots = [...clients.values()].map((c) => c.root);
+  const relevant = files.filter((p) => roots.some((r) => p === r || p.startsWith(r + "/")));
+  if (!relevant.length) return;
+  const changes = await watchedChanges(relevant, dirs, fsApi.exists);
+  for (const c of clients.values()) {
+    const mine = changes.filter((x) => x.path === c.root || x.path.startsWith(c.root + "/"));
+    if (mine.length) c.notify("workspace/didChangeWatchedFiles", { changes: mine.map((x) => ({ uri: fileUri(x.path), type: x.type })) });
+  }
+}
+
 const ROOT_MARKERS: Record<ServerKind, string[]> = {
   python: ["pyproject.toml", "setup.py", "requirements.txt", ".git"],
   clangd: ["compile_commands.json", "CMakeLists.txt", "Makefile", ".git"],
