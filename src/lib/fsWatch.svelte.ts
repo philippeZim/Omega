@@ -8,9 +8,9 @@ import { listen } from "./windowEvents";
  */
 export const fsChanges = $state({ seq: 0, dirs: [] as string[], files: [] as string[] });
 
-const fileListeners = new Set<(files: string[]) => void>();
-/** For non-component consumers (e.g. the LaTeX controller). */
-export function onFilesChanged(fn: (files: string[]) => void) {
+const fileListeners = new Set<(files: string[], dirs: string[]) => void>();
+/** For non-component consumers (e.g. the LaTeX controller). `dirs`: folders whose listing changed. */
+export function onFilesChanged(fn: (files: string[], dirs: string[]) => void) {
   fileListeners.add(fn);
   return () => fileListeners.delete(fn);
 }
@@ -19,7 +19,7 @@ listen<{ dirs: string[]; files: string[] }>("fs-changed", ({ payload }) => {
   fsChanges.dirs = payload.dirs;
   fsChanges.files = payload.files;
   fsChanges.seq++;
-  for (const fn of fileListeners) fn(payload.files);
+  for (const fn of fileListeners) fn(payload.files, payload.dirs);
 });
 
 /** Watches the open folder. A folder on an SSH server is watched once its connection is up
