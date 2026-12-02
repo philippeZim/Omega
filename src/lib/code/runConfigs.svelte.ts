@@ -175,7 +175,11 @@ export function problem(c: RunConfig): Key | null {
   return null;
 }
 
-export const absIn = (root: string, p: string) => (!p ? root : isAbsolute(p) ? p : joinPath(root, p.replace(/^\.\//, "")));
+export function absIn(root: string, p: string): string {
+  if (isAbsolute(p)) return p;
+  const rel = p.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  return !rel || rel === "." ? root : joinPath(root, rel);
+}
 
 /** Splits arguments like a POSIX shell does (quotes and backslashes), for the debugger. */
 export function splitArgs(s: string): string[] {
@@ -213,7 +217,10 @@ const which = (c: string) => invoke<string | null>("which_cmd", { cmd: c }).catc
  * Scala (the JVM needs the language server's classpath, so it starts like Debug, without breakpoints).
  */
 export async function runCommandOf(c: RunConfig, root: string): Promise<{ cmd: string; needs: ToolId[] } | { viaDebugger: true }> {
-  const target = c.target.trim();
+  // Paths are relative to the project: from another working folder they go in absolute.
+  const elsewhere = !!c.cwd.trim() && absIn(root, c.cwd.trim()) !== root;
+  const raw = c.target.trim();
+  const target = elsewhere && raw && !isAbsolute(raw) && !(c.type === "python" && pythonModule(raw)) ? absIn(root, raw) : raw;
   const args = c.args.trim() ? ` ${c.args.trim()}` : "";
   const env = (cmd: string) => withEnv(c.env, cmd);
   switch (c.type) {
@@ -233,11 +240,12 @@ export async function runCommandOf(c: RunConfig, root: string): Promise<{ cmd: s
     case "native":
       return { cmd: env(`${isAbsolute(target) ? q(target) : runRel(target.replace(/^\.\//, ""))}${args}`), needs: [] };
     case "go":
-      return { cmd: env(`${await goPrefix()}go run ${q(target || ".")}${args}`), needs: ["go"] };
+      return { cmd: env(`${await goPrefix()}go run ${q(target || (elsewhere ? root : "."))}${args}`), needs: ["go"] };
     case "ocaml": {
       const prefix = await ocamlShellPrefix();
       if (/\.ml$/i.test(target)) return { cmd: env(`${prefix}ocaml ${q(target)}${args}`), needs: ["ocaml"] };
-      return { cmd: env(`${prefix}dune exec ${q(`./${target.replace(/^\.\//, "").replace(/\.(exe|bc)$/, "")}.exe`)} --${args}`), needs: ["ocaml"] };
+      // dune finds the target from the project, whatever folder it runs in.
+      return { cmd: env(`${prefix}dune exec --root ${q(root)} ${q(`./${raw.replace(/^\.\//, "").replace(/\.(exe|bc)$/, "")}.exe`)} --${args}`), needs: ["ocaml"] };
     }
     case "mojo":
       return { cmd: env(`mojo run ${q(target)}${args}`), needs: ["mojo", "cc"] };
@@ -278,7 +286,9 @@ export async function configFromCurrent(project: Project | null, file: string | 
     if (bin) return { ...c, name: bin, type: "native", target: rel(joinPath(project!.root, `target/debug/${bin}`), root), build: "cargo build" };
   }
   // A lone compiled file: the build that writes the program, then the program.
-  if (kind === "file" && project?.run?.out && project.run.pre) return { ...c, type: "native", target: project.run.out, build: project.run.pre };
+  // The file goes in relative to the project, so the command stays readable and moves with it.
+  if (kind === "file" && project?.run?.out && project.run.pre)
+    return { ...c, type: "native", target: project.run.out, build: file ? project.run.pre.replaceAll(q(file), () => q(relFile)) : project.run.pre };
   switch (lang) {
     case "python": return { ...c, type: "python", target: relFile };
     case "javascript":

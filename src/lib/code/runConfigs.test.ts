@@ -84,11 +84,16 @@ describe("what Run starts per type", () => {
     expect(await run({ type: "native", target: "build/app", args: "--x" })).toBe("./build/app --x");
     expect(await run({ type: "native", target: "/opt/app" })).toBe("/opt/app");
     expect(await run({ type: "go", target: "" })).toMatch(/(^|" )go run \.$/);
-    expect(await run({ type: "ocaml", target: "bin/main", args: "a" })).toBe("dune exec ./bin/main.exe -- a");
+    expect(await run({ type: "ocaml", target: "bin/main", args: "a" })).toBe("dune exec --root /p ./bin/main.exe -- a");
     expect(await run({ type: "ocaml", target: "x.ml" })).toBe("ocaml x.ml");
     expect(await run({ type: "mojo", target: "m.mojo" })).toBe("mojo run m.mojo");
     expect(await run({ type: "java", target: "Main.java" })).toBe("debugger");
     expect(await run({ type: "scala", target: "a.Main" })).toBe("debugger");
+    // From another working folder, project paths go in absolute (a module stays a module).
+    expect(await run({ type: "python", target: "tools/a.py", cwd: "tools" })).toBe("uv run python /p/tools/a.py");
+    expect(await run({ type: "python", target: "pkg.mod", cwd: "tools" })).toBe("uv run python -m pkg.mod");
+    expect(await run({ type: "native", target: "build/app", cwd: "data" })).toBe("/p/build/app");
+    expect(await run({ type: "native", target: "build/app", cwd: "." })).toBe("./build/app");
     expect(await run({ command: "make run", env: { A: "1", B: "two words", "1X": "no" } })).toBe("export A=1 B='two words'; make run");
   });
 });
@@ -143,7 +148,8 @@ describe("Save current file as configuration", () => {
     const p = await detectProject("/w/main.cpp", "/w");
     const c = await configFromCurrent(p, "/w/main.cpp", "/w");
     expect(c).toMatchObject({ type: "native", name: "main.cpp", target: p!.run!.out });
-    expect(c.build).toContain("main.cpp -o");
+    expect(c.build).toMatch(/ main\.cpp -o /);
+    expect(c.build).not.toContain("/w/main.cpp");
   });
 
   test("CMake: configure when needed, build, then the executable", async () => {
