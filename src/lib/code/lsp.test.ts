@@ -5,6 +5,25 @@ import { emit } from "@tauri-apps/api/event";
 vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn() } }));
 vi.mock("../tools.svelte", () => ({ ensureTools: async () => true, withInstallProgress: async (_i: string, _n: string, f: () => any) => f(), serverProgressId: (k: string) => k }));
 
+// ---------------------------------------------------------------- watched files (#318)
+
+describe("watchedChanges", () => {
+  test("files in a folder whose listing changed are created or deleted, others changed", async () => {
+    const onDisk = new Set(["/p/src/new.py"]);
+    const r = await L.watchedChanges(["/p/src/new.py", "/p/src/gone.py", "/p/a.py"], ["/p/src"], async (f) => onDisk.has(f));
+    expect(r).toEqual([
+      { path: "/p/src/new.py", type: 1 },
+      { path: "/p/src/gone.py", type: 3 },
+      { path: "/p/a.py", type: 2 },
+    ]);
+  });
+
+  test("a failed check counts as created, so the server looks again", async () => {
+    const r = await L.watchedChanges(["ssh://b/p/x.py"], ["ssh://b/p"], async () => Promise.reject("ssh:disconnected"));
+    expect(r).toEqual([{ path: "ssh://b/p/x.py", type: 1 }]);
+  });
+});
+
 // ---------------------------------------------------------------- URIs (pure)
 
 describe("fileUri / uriPath", () => {

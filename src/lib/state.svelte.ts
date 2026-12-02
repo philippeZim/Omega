@@ -11,7 +11,7 @@ import { moveImagePermissions } from "./markdown/remoteImages.svelte";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as latexCtl from "./latex/controller.svelte";
 import { setLspHooks } from "./code/lspExtension";
-import { closeLspDoc, notifyFilesChanged, saveLspDoc } from "./code/lsp.svelte";
+import { closeLspDoc, notifyFilesChanged, saveLspDoc, watchedFilesChanged } from "./code/lsp.svelte";
 import { renameHooks } from "./code/rename.svelte";
 import { t } from "./i18n/index.svelte";
 import { onFilesChanged, watchRoot } from "./fsWatch.svelte";
@@ -64,6 +64,8 @@ renameHooks.openDoc = (path) => {
   return tab.headOf || !ed.hasDoc(tab.id) ? "readonly" : tab.id;
 };
 renameHooks.filesChanged = notifyFilesChanged;
+// Changes from outside Omega (terminal, git, other programs) reach the language servers too (#318).
+onFilesChanged((files, dirs) => void watchedFilesChanged(files, dirs));
 
 setLinkHandler(async (href, fromPath) => {
   if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return openUrl(href).catch((e) => ui.toast(String(e), "error"));
