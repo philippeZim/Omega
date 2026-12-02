@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { Action, Project } from "./projects";
 
@@ -10,6 +10,8 @@ const h = vi.hoisted(() => ({
   runTask: vi.fn(),
   runCommand: vi.fn(),
   ensure: vi.fn(async () => true),
+  /** Replaces the CMake project the mock detects. */
+  detect: null as ((file: string | null) => Project) | null,
 }));
 
 vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn(), prompt: vi.fn() } }));
@@ -32,13 +34,15 @@ vi.mock("../state.svelte", () => ({
 }));
 vi.mock("./projects", () => ({
   TEMPLATES: [],
-  detectProject: async (): Promise<Project> => {
+  detectProject: async (file: string | null): Promise<Project> => {
+    if (h.detect) return h.detect(file);
     const run: Action = { id: "run", label: "Run", cmd: `./build/${h.target}`, pre: "cmake --build build" };
     return { kind: "cmake", root: "/p", label: "CMake", run, build: { id: "build", label: "Build", cmd: "cmake --build build" }, test: null, more: [{ id: "x", label: "x", cmd: "echo x" }], needs: [] };
   },
 }));
 
-const { runner, refreshProject, runAction, createProject, chooseVersion } = await import("./runner.svelte");
+const { runner, refreshProject, runAction, createProject, chooseVersion, runSelected, buildSelected, buildForDebug } = await import("./runner.svelte");
+const rc = await import("./runConfigs.svelte");
 const { TEMPLATES } = await import("./projects");
 const { ui } = await import("../ui.svelte");
 
@@ -194,18 +198,16 @@ test("only actions tied to a file count as file-dependent", async () => {
   expect(fileDependent({ id: "build", label: "b", cmd: "cargo build" })).toBe(false);
 });
 
-test("a guest's Edit Run command stores nothing and says where it is set", async () => {
-  const { editRunCommand, runnerRemote } = await import("./runner.svelte");
-  const { ui } = await import("../ui.svelte");
-  const set = vi.spyOn(Storage.prototype, "setItem");
-  runner.project = { kind: "cmake", root: "collab:", label: "x", run: { id: "run", label: "Run", cmd: "on host" }, build: null, test: null, more: [], needs: [] };
-  runnerRemote.project = () => runner.project;
-  await editRunCommand();
+test("a guest runs the host's project, never a configuration of its own", async () => {
+  const { runnerRemote, activeConfig } = await import("./runner.svelte");
+  rc.runConfigs.list = [{ ...rc.blankConfig("command", "x"), id: "x", command: "echo x" }];
+  rc.runConfigs.selected = "x";
+  runnerRemote.project = () => null;
+  expect(activeConfig()).toBeNull();
   runnerRemote.project = null;
-  expect(ui.prompt).not.toHaveBeenCalled();
-  expect(set).not.toHaveBeenCalled();
-  expect(ui.toast).toHaveBeenCalled();
-  set.mockRestore();
+  expect(activeConfig()?.id).toBe("x");
+  rc.runConfigs.selected = "";
+  rc.runConfigs.list = [];
 });
 
 test("New Project stays closed during a guest session", async () => {
@@ -373,3 +375,64 @@ test("a large file: file-bound Run says why, project Run works without saving it
   }
 });
 
+describe("run configurations (#321)", () => {
+  const add = (c: Partial<import("./runConfigs.svelte").RunConfig>) => {
+    const cfg = { ...rc.blankConfig("command", "cfg"), id: "c1", ...c };
+    rc.runConfigs.root = "/p";
+    rc.runConfigs.list = [cfg];
+    rc.runConfigs.selected = cfg.id;
+    return cfg;
+  };
+  afterEach(() => {
+    rc.runConfigs.list = [];
+    rc.runConfigs.selected = "";
+  });
+
+  test("Run starts the selected configuration: build first, then the command in its folder with its environment", async () => {
+    await refreshProject();
+    add({ command: "./app --fast", build: "make -j", cwd: "out", env: { MODE: "dev x" } });
+    await runSelected();
+    const [slot, pre, cwd, , opts] = h.runTask.mock.calls[0];
+    expect([slot, pre, cwd]).toEqual(["build", "make -j", "/p"]);
+    opts.onExit(0);
+    expect(h.runTask.mock.calls[1].slice(0, 3)).toEqual(["run", "export MODE='dev x'; ./app --fast", "/p/out"]);
+  });
+
+  test("a native program runs from the project folder; Current file runs the detected Run", async () => {
+    await refreshProject();
+    add({ type: "native", target: "build/my app", args: "1 2" });
+    await runSelected();
+    expect(h.runCommand.mock.calls[0][0]).toBe("'./build/my app' 1 2");
+    rc.runConfigs.selected = "";
+    await runSelected();
+    expect(h.runTask.mock.calls.at(-1)?.[1]).toBe("cmake --build build");
+  });
+
+  test("Build uses the configuration's build command, or the detected one when it has none", async () => {
+    await refreshProject();
+    add({ command: "x", build: "make" });
+    await buildSelected();
+    expect(h.runTask.mock.calls[0].slice(0, 2)).toEqual(["build", "make"]);
+    add({ command: "x", build: "" });
+    await buildSelected();
+    expect(h.runTask.mock.calls[1].slice(0, 2)).toEqual(["build", "cmake --build build"]);
+  });
+
+  test("an incomplete configuration says what's missing and starts nothing", async () => {
+    await refreshProject();
+    vi.mocked(ui.toast).mockClear();
+    add({ type: "python", target: "" });
+    await runSelected();
+    expect(ui.toast).toHaveBeenCalledWith("Enter what to run.", "error");
+    expect(h.runCommand).not.toHaveBeenCalled();
+  });
+
+  test("the build before debugging reports whether it succeeded", async () => {
+    const c = add({ command: "x", build: "make" });
+    const ok = buildForDebug(c, "/p");
+    await vi.waitFor(() => expect(h.runTask).toHaveBeenCalled());
+    h.runTask.mock.calls[0][4].onExit(2);
+    expect(await ok).toBe(false);
+    expect(await buildForDebug({ ...c, build: "" }, "/p")).toBe(true);
+  });
+});

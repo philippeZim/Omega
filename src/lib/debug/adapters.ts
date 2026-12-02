@@ -2,6 +2,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { fsApi, basename, dirname, joinPath } from "../api";
 import { effectiveLang } from "../code/langOverride.svelte";
+import { absIn, jvmMainClass, pythonModule, type DebugType } from "../code/runConfigs.svelte";
+import type { LangId } from "../code/languages";
 import { refreshBinCopy, refreshRunCopy, runCopyName, shadowForLsp, workDir } from "../code/langRun";
 import { detectProject, runsAlone, pythonEntry, cmakeConfigure, cmakeExecutable } from "../code/projects";
 import { duneProjectIssue, duneSourcePath, nearestDuneProject, duneTarget, findDuneExecutables, pickExecutable, sameToolchain } from "../code/dune";
@@ -37,6 +39,36 @@ export interface Ctx {
   askInstall: (name: string) => Promise<boolean>;
   /** The start was stopped or replaced: long waits end, nothing may be left behind. */
   cancelled?: () => boolean;
+  /** From a run configuration (#321): what to start and how, instead of what the file suggests. */
+  config?: ConfigTarget;
+}
+
+export interface ConfigTarget {
+  type: DebugType;
+  /** As configured: a path relative to `root`, a Python module, a main class or a Go package. */
+  target: string;
+  /** The project folder the configuration belongs to. */
+  root: string;
+  args: string[];
+  env: Record<string, string>;
+  /** Absolute working folder. */
+  cwd: string;
+  python?: string;
+}
+
+/** Arguments as one string, for java-debug (it splits them itself). */
+const joinArgs = (args: string[]) => args.map((a) => (a === "" || /[\s"]/.test(a) ? `"${a.replace(/(["\\])/g, "\\$1")}"` : a)).join(" ");
+
+/** The configuration's arguments, environment and folder in the adapter's own launch format. */
+export function withConfig(plan: Plan, c: ConfigTarget): Plan {
+  const l = { ...plan.launch };
+  if (l.type === "scala") return plan; // Metals got them when the session started
+  if (l.type === "java") l.args = joinArgs(c.args);
+  else if (l.type === "ocaml.earlybird") l.arguments = c.args;
+  else l.args = c.args;
+  if (Object.keys(c.env).length) l.env = { ...(l.env ?? {}), ...c.env };
+  l.cwd = c.cwd;
+  return { ...plan, launch: l };
 }
 
 const exists = (p: string) => fsApi.exists(p);
@@ -232,14 +264,42 @@ async function delve(tools: string, ctx: Ctx): Promise<string> {
 }
 
 export async function planFor(ctx: Ctx): Promise<Plan> {
-  const info = effectiveLang(ctx.file);
-  const lang = info?.id;
+  const plan = await planCore(ctx);
+  return ctx.config ? withConfig(plan, ctx.config) : plan;
+}
+
+/** The language a configuration's debugger stands for (its target picks JavaScript or TypeScript). */
+function configLang(c: ConfigTarget): LangId | "native" {
+  if (c.type === "node") return /\.[cm]?tsx?$/i.test(c.target) ? "typescript" : "javascript";
+  return c.type;
+}
+
+/** Native program of a configuration: built by its build command, started by CodeLLDB. */
+async function nativePlan(c: ConfigTarget, ctx: Ctx): Promise<Plan> {
+  const program = absIn(c.root, c.target);
+  if (!(await exists(program))) throw new Error(t("code.rc.noProgram", { program: c.target }));
+  return {
+    label: basename(program),
+    cwd: c.root,
+    adapter: await codelldb(ctx),
+    launch: { type: "lldb", request: "launch", name: "Native", program, args: [], cwd: c.cwd, terminal: "integrated" },
+  };
+}
+
+async function planCore(ctx: Ctx): Promise<Plan> {
+  const cfg = ctx.config;
+  if (cfg?.type === "native") return nativePlan(cfg, ctx);
+  // A configuration's file is what runs, whatever is open (a module, class or package has none).
+  const fileTarget = cfg && !(cfg.type === "python" && pythonModule(cfg.target)) && !((cfg.type === "java" || cfg.type === "scala") && jvmMainClass(cfg.target)) && cfg.type !== "go";
+  if (fileTarget) ctx = { ...ctx, file: absIn(cfg.root, cfg.target) };
+  const info = cfg ? undefined : effectiveLang(ctx.file);
+  const lang = cfg ? configLang(cfg) : info?.id;
   const project = await detectProject(ctx.file, ctx.workspace);
-  const root = project?.root ?? dirname(ctx.file);
+  const root = cfg?.root ?? project?.root ?? dirname(ctx.file);
   const tools = await toolsDir();
-  const alone = await runsAlone(ctx.file, ctx.workspace);
+  const alone = cfg ? false : await runsAlone(ctx.file, ctx.workspace);
   const ownCopy = async () => {
-    const name = runCopyName(lang!, await fsApi.readFile(ctx.file))!;
+    const name = runCopyName(lang as LangId, await fsApi.readFile(ctx.file))!;
     const copy = await refreshRunCopy(ctx.file, name);
     return { file: ctx.file, copy };
   };
@@ -259,12 +319,19 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
         await need(["uv"]);
         await capture("uv", ["sync"], root, ctx);
       }
-      const python = await findPython(root, ctx);
+      const python = cfg?.python?.trim() || (await findPython(root, ctx));
       if (!(await exists(`${dir}/debugpy`))) await need(["uv"]);
       await ensure("debugpy", `${dir}/debugpy`, t("code.ad.debugpy"), ctx);
+      if (cfg && pythonModule(cfg.target))
+        return {
+          label: `Python · ${cfg.target}`,
+          cwd: root,
+          adapter: { kind: "stdio", cmd: python, args: ["-m", "debugpy.adapter"], env: { PYTHONPATH: dir } },
+          launch: { type: "python", request: "launch", name: "Python", module: cfg.target, cwd: root, python, console: "integratedTerminal", justMyCode: true, redirectOutput: false },
+        };
       // Package projects without a __main__ guard: debug the [project.scripts] entry point.
       let program = ctx.file;
-      const entry = await pythonEntry(ctx.file, root);
+      const entry = cfg ? { kind: "file" as const, file: ctx.file } : await pythonEntry(ctx.file, root);
       if (entry.kind === "script") {
         const [mod, fn = "main"] = entry.target.split(":");
         program = await tmpPath(`omega-entry-${entry.name}.py`);
@@ -371,14 +438,17 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
       if (alone && !(await which("javac"))) throw new Error(t("code.ad.javaNeedsJdk"));
       const hasJar = (await javaDebugBundles()).length > 0;
       if (!hasJar) await ensure("javadebug", `${dir}/__missing__`, t("code.ad.javadebug"), ctx);
+      const mainClass = cfg && jvmMainClass(cfg.target) ? cfg.target.trim() : null;
+      // A main class has no file of its own: the language server of the open Java file finds it.
+      if (mainClass && effectiveLang(ctx.file)?.id !== "java") throw new Error(t("code.rc.openJavaFile"));
       const javaFile = alone ? await ownServerCopy() : ctx.file;
-      const lsp = await clientFor(info!, javaFile, ctx.workspace, async () => ctx.askInstall("Eclipse JDT Language Server"), true);
+      const lsp = await clientFor(info ?? effectiveLang(javaFile)!, javaFile, ctx.workspace, async () => ctx.askInstall("Eclipse JDT Language Server"), true);
       if (!lsp) throw new Error((await javaTooOld()) ?? t("code.ad.noJavaLsp"));
       ctx.log(t("code.ad.resolvingMain"));
       // A failed Gradle/Maven import is why these find nothing: say that instead.
       const orImportError = (e: unknown) => (lsp.importError ? new Error(t("code.lsp.javaImportFailed", { err: lsp.importError })) : e);
       const mains: Json[] = (await lsp.request<Json[]>("workspace/executeCommand", { command: "vscode.java.resolveMainClass", arguments: [] }, 60000).catch((e) => { throw orImportError(e); })) ?? [];
-      const main = mains.find((m) => m.filePath === javaFile) ?? mains[0];
+      const main = mainClass ? mains.find((m) => m.mainClass === mainClass) : (mains.find((m) => m.filePath === javaFile) ?? mains[0]);
       if (!main) throw orImportError(new Error(t("code.ad.noMain")));
       const [modulePaths, classPaths] = await lsp.request("workspace/executeCommand", { command: "vscode.java.resolveClasspath", arguments: [main.mainClass, main.projectName] }, 60000).catch((e) => { throw orImportError(e); });
       const port: number = await lsp.request("workspace/executeCommand", { command: "vscode.java.startDebugSession", arguments: [] }, 30000);
@@ -395,6 +465,8 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
       await need(["jdk"]);
       // Metals' debugger attaches through the JDK's debug interface (JDI), which a JRE lacks.
       if (!(await which("javac"))) throw new Error(t("code.ad.scalaNeedsJdk"));
+      const mainClass = cfg && jvmMainClass(cfg.target) ? cfg.target.trim() : null;
+      if (mainClass && effectiveLang(ctx.file)?.id !== "scala") throw new Error(t("code.rc.openScalaFile"));
       const paused = () => metalsPausedFor(ctx.file, ctx.workspace);
       let scalaFile = ctx.file;
       if (alone) {
@@ -404,10 +476,13 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
         scalaFile = await ownServerCopy();
         await buildUnlessPaused("scala-cli", ["setup-ide", "."], dirname(scalaFile), ctx, () => toolPausedBy("metals", dirname(ctx.file)) !== null, "code.lsp.metalsPaused");
       }
-      const lsp = await clientFor(info!, scalaFile, ctx.workspace, async () => ctx.askInstall("Metals"));
+      const lsp = await clientFor(info ?? effectiveLang(scalaFile)!, scalaFile, ctx.workspace, async () => ctx.askInstall("Metals"));
+      // A configuration's arguments and environment go to Metals, which starts the program.
+      const extra = cfg ? { args: cfg.args, jvmOptions: [], env: cfg.env } : {};
+      const params = mainClass ? { mainClass, ...extra } : { path: fileUri(scalaFile), runType: "run", ...extra };
       if (!lsp) throw new Error(t((await paused()) ? "code.lsp.metalsPaused" : "code.ad.noScalaLsp"));
       const session = await startScalaSession(
-        () => lsp.request<{ name: string; uri: string }>("workspace/executeCommand", { command: "debug-adapter-start", arguments: [{ path: fileUri(scalaFile), runType: "run" }] }, 60000),
+        () => lsp.request<{ name: string; uri: string }>("workspace/executeCommand", { command: "debug-adapter-start", arguments: [params] }, 60000),
         ctx,
       ).catch(async (e) => {
         throw (await paused()) ? new Error(t("code.lsp.metalsPaused")) : e;
@@ -487,6 +562,13 @@ export async function planFor(ctx: Ctx): Promise<Plan> {
       const env = (await goInfo())?.program_env;
       const launch = (program: string) => ({ type: "go", request: "launch", name: "Go", mode: "exec", program, args: [], cwd: root, stopOnEntry: false, ...(env ? { env } : {}) });
       const build = (args: string[], cwd: string) => buildUnlessPaused("go", args, cwd, ctx, paused, "code.lsp.goplsPaused");
+      if (cfg) {
+        // A configuration's package (or file), built with what Delve needs.
+        const program = await tmpPath(exe("omega-dbg-go-config"));
+        await build(["build", GO_DEBUG_FLAGS, "-o", program, cfg.target.trim() || "."], root);
+        held();
+        return { label: `Go · ${cfg.target.trim() || "."}`, cwd: root, adapter, launch: launch(program) };
+      }
       if (alone) {
         // In the build folder, which holds no links: a go.mod next to the file doesn't apply.
         const copy = await refreshBinCopy(ctx.file, "omega_main.go");

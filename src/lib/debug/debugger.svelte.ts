@@ -1,7 +1,9 @@
 /** Debug controller: drives DAP sessions and keeps the shared store in sync. */
 import { backendErrorText } from "../backendError";
 import { DapSession } from "./dap";
-import { planFor, type Plan } from "./adapters";
+import { planFor, type ConfigTarget, type Plan } from "./adapters";
+import { activeConfig, buildForDebug, runConfigHooks } from "../code/runner.svelte";
+import { runConfigs, debuggerOf, problem, splitArgs, absIn, type RunConfig } from "../code/runConfigs.svelte";
 import { dbg, dbgHooks, dbgRemote, saveWatches, SHARED_BP, type Frame, type VarNode } from "./store.svelte";
 import { debugRefresh } from "./editorExt";
 import { limited, mojoKnownThreads, mojoThreads, mojoValue, WORKER_FRAMES } from "./mojoValues";
@@ -25,7 +27,7 @@ let mojo = false;
 let sessions: DapSession[] = [];
 let tcpPort: number | null = null;
 let serverProcId: string | null = null;
-let lastPlan: { file: string; byGuest: boolean } | null = null;
+let lastPlan: { file: string; byGuest: boolean; config?: RunConfig } | null = null;
 let sourcePath: Plan["sourcePath"];
 /** The debugged file when the adapter works on a private copy of it. */
 let shadow: Plan["shadow"];
@@ -148,25 +150,46 @@ async function launchSession(s: DapSession, request: "launch" | "attach", args: 
 export async function startDebugging() {
   const r = remote();
   if (r) return r.start();
+  const c = activeConfig();
+  if (c) return startConfig(c);
   const tab = activeTab();
   if (!tab?.path) return ui.toast(t("code.dbg.saveFirst"), "error");
   quiet = false;
   await startFile(tab.path, "", false);
 }
 
-async function startFile(file: string, actor: string, byGuest: boolean) {
-  if (app.tabs.some((x) => x.path === file && x.large)) return ui.toast(t("code.large.noDebug"), "error");
+/**
+ * Debugs a run configuration (#321): its build command first in the Build tab, then its program
+ * with its arguments, environment and folder. `noDebug`: Run for Java and Scala, which start
+ * through the debugger to get the language server's classpath; the debug panel stays closed.
+ */
+export async function startConfig(c: RunConfig, noDebug = false) {
+  const root = runConfigs.root;
+  if (!root) return;
+  const type = debuggerOf(c);
+  if (!type) return ui.toast(t("code.rc.noDebug", { name: c.name }), "error");
+  const missing = problem(c);
+  if (missing) return ui.toast(t(missing), "error");
+  if (!(await buildForDebug(c, root))) return;
+  quiet = noDebug;
+  const config: ConfigTarget = { type, target: c.target.trim(), root, args: splitArgs(c.args), env: c.env, cwd: absIn(root, c.cwd), python: c.python };
+  await startFile(activeTab()?.path ?? root, "", false, { config, source: c, noDebug });
+}
+runConfigHooks.startJvm = (c) => void startConfig(c, true);
+
+async function startFile(file: string, actor: string, byGuest: boolean, cfg?: { config: ConfigTarget; source: RunConfig; noDebug: boolean }) {
+  if (!cfg && app.tabs.some((x) => x.path === file && x.large)) return ui.toast(t("code.large.noDebug"), "error");
   const gen = ++startGen;
   starting = true;
   try {
-    await runStart(gen, file, actor, byGuest);
+    await runStart(gen, file, actor, byGuest, cfg);
   } catch (e) {
     if (gen === startGen) starting = false; // a failed save must not block later starts
     throw e;
   }
 }
 
-async function runStart(gen: number, file: string, actor: string, byGuest: boolean) {
+async function runStart(gen: number, file: string, actor: string, byGuest: boolean, cfg?: { config: ConfigTarget; source: RunConfig; noDebug: boolean }) {
   const stale = () => gen !== startGen;
   if (closing || (dbg.status !== "idle" && dbg.status !== "terminated")) await teardown();
   if (stale()) return;
@@ -187,7 +210,7 @@ async function runStart(gen: number, file: string, actor: string, byGuest: boole
   dbg.status = "starting";
   dbg.label = t("code.dbg.preparing");
   resetPause();
-  lastPlan = { file, byGuest };
+  lastPlan = { file, byGuest, config: cfg?.source };
 
   let plan: Plan;
   try {
@@ -197,7 +220,9 @@ async function runStart(gen: number, file: string, actor: string, byGuest: boole
       log,
       askInstall: (name) => ui.confirm(t("code.dbg.installTitle"), t("code.dbg.installMsg", { name }), t("code.install")),
       cancelled: stale,
+      config: cfg?.config,
     });
+    if (cfg?.noDebug) plan = { ...plan, launch: { ...plan.launch, noDebug: true } };
   } catch (e) {
     if (stale()) return;
     starting = false;
@@ -309,10 +334,13 @@ export async function restartDebugging() {
   const r = remote();
   if (r) return r.restart();
   const file = lastPlan?.file;
+  const config = lastPlan?.config;
   const { gen, stopped } = beginRestart();
   try {
     await stopped;
     if (gen !== startGen) return; // stopped or started again meanwhile
+    // A configuration runs what it names, whatever file is open.
+    if (config) return await startConfig(config);
     if (file && activeTab()?.path !== file) await openFile(file, false, true);
     if (gen !== startGen) return;
     await startDebugging();

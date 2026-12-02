@@ -173,6 +173,15 @@ describe("detectProject", () => {
     expect(p.needs).toEqual(["cmake", "cc"]);
   });
 
+  test("a lone C++ file names the program its build writes, an interpreted one has none (#320)", async () => {
+    const p = (await detectProject("/w/main.cpp", "/w"))!;
+    expect(p.kind).toBe("file");
+    expect(p.run?.out).toMatch(/omega-main$/);
+    expect(p.run?.cmd).toBe(p.run?.out);
+    expect(p.run?.pre).toContain(`-o ${p.run?.out}`);
+    expect((await detectProject("/w/app.js", "/w"))!.run?.out).toBeUndefined();
+  });
+
   test("CMake: add_executable(${PROJECT_NAME}) runs the project() name, not the folder name", async () => {
     files["/work/c/CMakeLists.txt"] = "cmake_minimum_required(VERSION 3.20)\nproject(hello C)\nadd_executable(${PROJECT_NAME} main.c)\n";
     expect((await detectProject("/work/c/main.c", "/work/c"))!.run?.cmd).toBe("./build/hello");
