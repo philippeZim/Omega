@@ -58,7 +58,7 @@ const PY_DEV: [string, string][] = [
   ["pytest-cov", "Test coverage for pytest"],
   ["ruff", "Linter and formatter"],
   ["mypy", "Static type checking"],
-  ["basedpyright", "Static type checking"],
+  ["ty", "Static type checking"],
   ["ipython", "Interactive shell"],
   ["ipykernel", "Jupyter kernel"],
   ["pre-commit", "Git hooks"],

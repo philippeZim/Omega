@@ -371,7 +371,7 @@ describe("lspExtension diagnostics", () => {
     const doc = "def f():\n    retrun x\n";
     const c = fakeClient();
     c.diagnostics.set(URI, [
-      { range: range(1, 4, 1, 10), severity: 1, message: "undefined name", source: "pyright" },
+      { range: range(1, 4, 1, 10), severity: 1, message: "undefined name", source: "ty" },
       { range: range(1, 11, 1, 11), severity: 2, message: "empty range" },
       { range: range(0, 0, 0, 3), severity: 3, message: "info" },
       { range: range(0, 4, 0, 5), severity: 4, message: "hint" },
@@ -385,7 +385,7 @@ describe("lspExtension diagnostics", () => {
     const d = diagsOf(v).map((x) => [x.message, x.severity, x.at, x.source]);
     expect(d).toEqual(
       expect.arrayContaining([
-        ["undefined name", "error", [13, 19], "pyright"],
+        ["undefined name", "error", [13, 19], "ty"],
         ["empty range", "warning", [20, 21], undefined], // empty → one character wide
         ["info", "info", [0, 3], undefined],
         ["hint", "hint", [4, 5], undefined],
