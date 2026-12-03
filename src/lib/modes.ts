@@ -1,7 +1,8 @@
 import type { Extension } from "@codemirror/state";
 import { EditorView, lineNumbers, highlightActiveLineGutter, highlightActiveLine } from "@codemirror/view";
 import { foldGutter, indentOnInput, bracketMatching, foldKeymap } from "@codemirror/language";
-import { closeBrackets, closeBracketsKeymap, autocompletion, completionKeymap } from "@codemirror/autocomplete";
+import { closeBrackets, closeBracketsKeymap, autocompletion } from "@codemirror/autocomplete";
+import { completionKeymap } from "./completionKeys";
 import { keymap } from "@codemirror/view";
 import { syntaxHighlighting } from "@codemirror/language";
 import { markdown, markdownLanguage, markdownKeymap } from "@codemirror/lang-markdown";
@@ -69,7 +70,8 @@ export function modeExtensions(mode: Mode, rawPath: string | null): Extension {
         highlightActiveLine(),
         bracketMatching(),
         closeBrackets(),
-        keymap.of([...closeBracketsKeymap, ...completionKeymap]),
+        keymap.of(closeBracketsKeymap),
+        completionKeymap,
         latexExtensions(path),
         EditorView.editorAttributes.of({ class: "mode-latex" }),
       ];
@@ -86,7 +88,8 @@ export function modeExtensions(mode: Mode, rawPath: string | null): Extension {
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
-        keymap.of([...closeBracketsKeymap, ...foldKeymap, ...completionKeymap]),
+        keymap.of([...closeBracketsKeymap, ...foldKeymap]),
+        completionKeymap,
         lang ? lang.ext() : [],
         indentFor(lang),
         syntaxHighlighting(codeHighlight),
