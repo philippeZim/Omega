@@ -103,7 +103,12 @@ pub async fn write_file(path: String, content: String) -> Result<(), String> {
     if let Some(r) = remote::of(&path) {
         return r.call(Op::WriteFile { path: r.path.clone(), data: Bytes(content.into_bytes()) }).await;
     }
-    blocking(move || omega_core::fs::write_file(&path, content.as_bytes())).await
+    blocking(move || {
+        // The content it had goes into the local history first (#171).
+        crate::history::before_write(&path, content.as_bytes());
+        omega_core::fs::write_file(&path, content.as_bytes())
+    })
+    .await
 }
 
 /// Creates a new empty file. Fails instead of truncating if the file already exists.
@@ -146,7 +151,11 @@ fn create_dir_for(owner: &str, path: String) -> Result<(), String> {
 pub async fn rename_path(window: tauri::WebviewWindow, from: String, to: String) -> Result<(), String> {
     match (remote::of(&from), remote::of(&to)) {
         (Some(a), Some(b)) if a.conn == b.conn => a.call(Op::Rename { root: remote_root(window.label(), &a), from: a.path.clone(), to: b.path }).await,
-        (None, None) => rename_path_for(window.label(), from, to),
+        (None, None) => {
+            rename_path_for(window.label(), from.clone(), to.clone())?;
+            crate::history::renamed(&from, &to);
+            Ok(())
+        }
         // Moving between this computer and a server (or two servers) isn't a rename.
         _ => Err("fs:other_device".into()),
     }

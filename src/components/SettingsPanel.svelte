@@ -15,6 +15,7 @@
   import * as ed from "../lib/editor";
   import KeybindingEditor from "./KeybindingEditor.svelte";
   import { app, activeTab, toggleSpell, setSpellLang, spellLangFor } from "../lib/state.svelte";
+  import { historySettings, setLocalHistory } from "../lib/history.svelte";
   import { remoteImages, setAlwaysAllowImages } from "../lib/markdown/remoteImages.svelte";
   import { SPELL_LANGS } from "../lib/spell";
   import { control, setControlEnabled, regenerateToken, mcpAddCommand, setControlPort } from "../lib/ai/control.svelte";
@@ -145,6 +146,10 @@
           <div class="srow">
             <div><b>{t("app.settings.gitBlame")}</b><span class="sub2">{t("app.settings.gitBlameSub")}</span></div>
             <button class="switch" class:on={blameSettings.enabled} onclick={() => setGitBlame(!blameSettings.enabled)} role="switch" aria-checked={blameSettings.enabled} aria-label={t("app.settings.gitBlame")}><span></span></button>
+          </div>
+          <div class="srow">
+            <div><b>{t("app.settings.localHistory")}</b><span class="sub2">{t("app.settings.localHistorySub")}</span></div>
+            <button class="switch" class:on={historySettings.enabled} onclick={() => setLocalHistory(!historySettings.enabled)} role="switch" aria-checked={historySettings.enabled} aria-label={t("app.settings.localHistory")}><span></span></button>
           </div>
           <div class="srow">
             <div><b>{t("app.settings.remoteImages")}</b><span class="sub2">{t("app.settings.remoteImagesSub")}</span></div>
