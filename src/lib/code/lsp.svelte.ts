@@ -1,6 +1,5 @@
 /** Minimal LSP client: one server process per (server kind, project root), full-text document sync. */
 import { backendErrorText } from "../backendError";
-import { onGlobalChange } from "../windowStorage";
 import { invoke } from "@tauri-apps/api/core";
 import { onRpc } from "../rpc";
 import { t, type Key } from "../i18n/index.svelte";
@@ -623,32 +622,18 @@ export async function javaDebugBundles(): Promise<string[]> {
   }
 }
 
-/** Strict Python type checking (basedpyright's "recommended" mode); off by default. */
-export const lspSettings = $state({ strictPython: localStorage.getItem("strictPython") === "true" });
+// The strict-checking toggle went with basedpyright (#322): ty is lenient about unannotated code.
+localStorage.removeItem("strictPython");
 
 /**
- * Answers for `workspace/configuration`. basedpyright requests the "python" and "basedpyright"
- * sections and reads `analysis.typeCheckingMode`. Its default "recommended" mode flags every
- * unannotated parameter, so unless strict checking is on we use pyright's "standard" mode.
- * A project's own pyrightconfig.json / [tool.basedpyright] still takes precedence.
+ * Answers for `workspace/configuration`. ty asks for its "ty" section: an empty object keeps its
+ * defaults (lenient about unannotated code); a project's own [tool.ty] / ty.toml applies on top.
  */
 function serverSetting(kind: ServerKind, section?: string): Json {
-  if (kind === "python" && (section === "basedpyright" || section === "python"))
-    return { analysis: { typeCheckingMode: lspSettings.strictPython ? "recommended" : "standard" } };
+  if (kind === "python" && section === "ty") return {};
   if (kind === "scala" || kind === "go") return {}; // Metals and gopls read their section as an object
   return null;
 }
-
-export function setStrictPython(on: boolean) {
-  lspSettings.strictPython = on;
-  localStorage.setItem("strictPython", String(on));
-  // Running servers re-pull their configuration and re-check open files.
-  for (const c of clients.values()) if (c.kind === "python") c.notify("workspace/didChangeConfiguration", { settings: null });
-}
-
-onGlobalChange("strictPython", (v) => {
-  if ((v === "true") !== lspSettings.strictPython) setStrictPython(v === "true");
-});
 
 async function resolveCommand(kind: ServerKind, root: string): Promise<{ cmd: string; args: string[]; init?: Json } | null> {
   const tools = await toolsDir();
@@ -662,8 +647,9 @@ async function resolveCommand(kind: ServerKind, root: string): Promise<{ cmd: st
   };
   switch (kind) {
     case "python": {
-      const cmd = await first(`${tools}/python/node_modules/.bin/basedpyright-langserver`, "basedpyright-langserver", "pyright-langserver");
-      return cmd ? { cmd, args: ["--stdio"] } : null;
+      // ty (#322): Omega's own copy is on its PATH; on an SSH server pip puts it in tools/ty/bin.
+      const cmd = await first(`${tools}/ty/bin/${exe("ty")}`, "ty");
+      return cmd ? { cmd, args: ["server"] } : null;
     }
     case "typescript": {
       // An older managed install pulled TypeScript 7 (no lib/tsserver.js): treat it as missing so it is reinstalled.
@@ -742,7 +728,7 @@ async function resolveCommand(kind: ServerKind, root: string): Promise<{ cmd: st
 }
 
 export const INSTALLABLE: Partial<Record<ServerKind, string>> = {
-  python: "basedpyright (Python)",
+  python: "ty (Python)",
   clangd: "clangd (C/C++)",
   typescript: "typescript-language-server (JS/TS)",
   java: "Eclipse JDT Language Server (Java)",
@@ -757,7 +743,7 @@ export const INSTALLABLE: Partial<Record<ServerKind, string>> = {
 };
 
 /** Tools a language server installation builds on. */
-const PREREQ: Partial<Record<ServerKind, ToolId[]>> = { python: ["node"], typescript: ["node"], java: ["jdk"], rust: ["rust"], scala: ["jdk", "scala"], ocaml: ["ocaml"], go: ["go"] };
+const PREREQ: Partial<Record<ServerKind, ToolId[]>> = { typescript: ["node"], java: ["jdk"], rust: ["rust"], scala: ["jdk", "scala"], ocaml: ["ocaml"], go: ["go"] };
 
 /** `askInstall` for work the host didn't start itself: never prompts, and doesn't count as declining. */
 export const neverInstall = async (_kind: ServerKind, _name: string) => false;

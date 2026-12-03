@@ -129,7 +129,7 @@ beforeEach(async () => {
 });
 
 const URI = "file:///p/a.py";
-const err = (line: number, message = "bad") => ({ range: { start: { line, character: 0 }, end: { line, character: 3 } }, severity: 1, message, source: "Pyright" });
+const err = (line: number, message = "bad") => ({ range: { start: { line, character: 0 }, end: { line, character: 3 } }, severity: 1, message, source: "ty" });
 function diagnose(list: any[], version?: number) {
   h.client.diagnostics.set(URI, list);
   h.client.diagnosticVersions.set(URI, version);

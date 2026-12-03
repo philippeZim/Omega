@@ -332,6 +332,7 @@ export async function detectProject(file: string | null, workspace: string | nul
         act("remove", "code.act.removeDep", "uv remove {}", { ask: askPkgPlain, suggest: suggestPythonRemove(p.root), arg: (v) => pythonRemoveArg(p.root, v) }),
         act("fmt", "code.act.ruffFmt", "uvx ruff format"),
         act("lint", "code.act.ruffLint", "uvx ruff check"),
+        act("types", "code.act.tyCheck", "uvx ty check"),
         { id: "lock", label: "uv lock", cmd: "uv lock" },
       ],
     };

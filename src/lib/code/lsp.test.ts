@@ -138,7 +138,7 @@ beforeEach(async () => {
 afterEach(() => vi.useRealTimers());
 
 async function readyClient(kind: "python" | "rust" = "python", root = "/w/proj") {
-  const c = new L.LspClient(kind, root, "pyright-langserver", ["--stdio"]);
+  const c = new L.LspClient(kind, root, "ty", ["server"]);
   await c.ready;
   return c;
 }
@@ -146,7 +146,7 @@ async function readyClient(kind: "python" | "rust" = "python", root = "/w/proj")
 describe("LspClient", () => {
   test("start: spawns, initializes, sends initialized and becomes ready", async () => {
     const c = await readyClient();
-    expect(calls.find(([cmd]) => cmd === "proc_spawn")![1]).toEqual({ id: c.id, cmd: "pyright-langserver", args: ["--stdio"], cwd: "/w/proj" });
+    expect(calls.find(([cmd]) => cmd === "proc_spawn")![1]).toEqual({ id: c.id, cmd: "ty", args: ["server"], cwd: "/w/proj" });
     const init = srv.sent[0];
     expect(init).toMatchObject({ jsonrpc: "2.0", id: 1, method: "initialize" });
     expect(init.params).toMatchObject({ rootUri: "file:///w/proj", rootPath: "/w/proj", workspaceFolders: [{ uri: "file:///w/proj", name: "proj" }] });
@@ -242,13 +242,13 @@ describe("LspClient", () => {
   test("server requests are answered (configuration, workspaceFolders, unknown → null)", async () => {
     const c = await readyClient();
     srv.sent = [];
-    await srv.send({ jsonrpc: "2.0", id: 5, method: "workspace/configuration", params: { items: [{ section: "basedpyright" }, { section: "other" }] } });
+    await srv.send({ jsonrpc: "2.0", id: 5, method: "workspace/configuration", params: { items: [{ section: "ty" }, { section: "other" }] } });
     await srv.send({ jsonrpc: "2.0", id: 6, method: "workspace/workspaceFolders" });
     await srv.send({ jsonrpc: "2.0", id: 7, method: "client/registerCapability", params: {} });
     await srv.send({ jsonrpc: "2.0", id: 8, method: "workspace/applyEdit", params: {} });
     await settle();
     expect(srv.sent).toEqual([
-      { jsonrpc: "2.0", id: 5, result: [{ analysis: { typeCheckingMode: "standard" } }, null] },
+      { jsonrpc: "2.0", id: 5, result: [{}, null] },
       { jsonrpc: "2.0", id: 6, result: [{ uri: "file:///w/proj", name: "/w/proj" }] },
       { jsonrpc: "2.0", id: 7, result: null },
       { jsonrpc: "2.0", id: 8, result: { applied: false } },
@@ -502,7 +502,7 @@ describe("client registry", () => {
         if (cmd === "tools_dir") return "/tools";
         if (cmd === "cmd_works") return true;
         if (cmd === "path_exists" && files.includes(args.path)) return true;
-        if (cmd === "which_cmd") return args.cmd === "basedpyright-langserver" ? "/usr/bin/basedpyright-langserver" : args.cmd === "/tools/mojo/bin/mojo-lsp-server" ? args.cmd : null;
+        if (cmd === "which_cmd") return args.cmd === "ty" ? "/usr/bin/ty" : args.cmd === "/tools/mojo/bin/mojo-lsp-server" ? args.cmd : null;
         if (cmd === "path_exists") return false;
         if (cmd === "proc_spawn") spawned.push(args.id);
         if (cmd === "proc_send") {
@@ -599,7 +599,7 @@ describe("client registry", () => {
     mockIPC(
       (cmd, args: any) => {
         if (cmd === "tools_dir") return "/tools";
-        if (cmd === "which_cmd") return args.cmd === "basedpyright-langserver" ? "/usr/bin/basedpyright-langserver" : null;
+        if (cmd === "which_cmd") return args.cmd === "ty" ? "/usr/bin/ty" : null;
         if (cmd === "path_exists") return false;
         if (cmd === "proc_spawn") spawned.push(args.id);
         if (cmd === "proc_send" && JSON.parse(args.msg).method === "initialize")
@@ -665,7 +665,7 @@ describe("client registry", () => {
     mockIPC(
       (cmd, args: any) => {
         if (cmd === "tools_dir") return "/tools";
-        if (cmd === "which_cmd") return args.cmd === "basedpyright-langserver" ? "/usr/bin/basedpyright-langserver" : null;
+        if (cmd === "which_cmd") return args.cmd === "ty" ? "/usr/bin/ty" : null;
         if (cmd === "path_exists") return false;
         if (cmd === "proc_spawn") spawned.push(args.id);
         if (cmd === "proc_kill") killed.push(args.id);
@@ -728,7 +728,7 @@ describe("client registry", () => {
     mockIPC(
       (cmd, args: any) => {
         if (cmd === "tools_dir") return "/tools";
-        if (cmd === "which_cmd") return args.cmd === "basedpyright-langserver" ? "/usr/bin/basedpyright-langserver" : null;
+        if (cmd === "which_cmd") return args.cmd === "ty" ? "/usr/bin/ty" : null;
         if (cmd === "path_exists") return false;
         if (cmd === "proc_spawn") spawned.push(args.id);
         if (cmd === "proc_send") {
@@ -772,7 +772,7 @@ describe("client registry", () => {
     mockIPC(
       (cmd, args: any) => {
         if (cmd === "tools_dir") return "/tools";
-        if (cmd === "which_cmd") return args.cmd === "basedpyright-langserver" ? "/usr/bin/basedpyright-langserver" : null;
+        if (cmd === "which_cmd") return args.cmd === "ty" ? "/usr/bin/ty" : null;
         if (cmd === "path_exists") return false;
         if (cmd === "proc_spawn") spawned.push(args.id);
         if (cmd === "proc_send") {
@@ -877,7 +877,7 @@ describe("client registry", () => {
     mockIPC((cmd) => (cmd === "tools_dir" ? "/tools" : cmd === "path_exists" ? false : null), { shouldMockEvents: true });
     const ask = vi.fn(async () => false);
     expect(await L.clientFor(PY, "/w/a.py", "/w", ask)).toBeNull();
-    expect(ask).toHaveBeenCalledWith("python", "basedpyright (Python)");
+    expect(ask).toHaveBeenCalledWith("python", "ty (Python)");
     expect(L.lspState.status["python|/w"]).toBe("missing");
   });
 

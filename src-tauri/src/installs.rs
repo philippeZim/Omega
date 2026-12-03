@@ -175,11 +175,12 @@ fn locate(id: &str) -> (&'static str, Option<PathBuf>, Option<String>) {
             system_tool(tool_cmds(name), name != "sbt")
         }
         ("lsp", "python") => {
-            let d = t.join("python").join("node_modules");
-            match env::which(&env::norm(d.join(".bin").join("basedpyright-langserver"))) {
-                Some(p) => omega(p, json_version(&d.join("basedpyright").join("package.json"))),
-                None => system_tool(&["basedpyright-langserver", "pyright-langserver"], false),
+            // ty, downloaded like a tool (#322).
+            if let Some(bin) = manifest.get("ty").map(PathBuf::from).filter(|p| p.is_dir()) {
+                let exe = env::which(&env::norm(bin.join("ty"))).unwrap_or_else(|| bin.join("ty"));
+                return omega(exe.clone(), exe_version(&exe, &["--version"]));
             }
+            system_tool(&["ty"], true)
         }
         ("lsp", "typescript") => {
             let d = t.join("typescript").join("node_modules");
@@ -554,7 +555,7 @@ fn latest(id: &str) -> Result<Option<String>, String> {
             let tail = tail.rsplit(':').next().unwrap_or(tail);
             extract_version(tail).ok_or("installs:no_version:rustup")?
         }
-        "lsp:python" => npm_latest("basedpyright")?,
+        "lsp:python" => gh_latest("astral-sh/ty")?,
         "lsp:typescript" => npm_latest("typescript-language-server")?,
         "lsp:java" => crate::jdtls::VERSION.to_string(), // pinned: see jdtls.rs
         "debug:codelldb" => gh_latest("vadimcn/codelldb")?,
@@ -644,7 +645,14 @@ fn uninstall(id: &str) -> Result<(), String> {
             }
             run_ok(env::tool("rustup")?.args(["component", "remove", "rust-analyzer"]))
         }
-        ("lsp", "python") => remove_dir(&t.join("python")),
+        ("lsp", "python") => {
+            let _ = remove_dir(&t.join("python")); // basedpyright, the server before ty
+            if !manifest.contains_key("ty") {
+                return Err("installs:not_ours:ty".into());
+            }
+            remove_dir(&t.join("ty"))?;
+            crate::tools::forget("ty")
+        }
         ("lsp", "typescript") => remove_dir(&t.join("typescript")),
         ("lsp", "scala") => remove_dir(&t.join("metals")),
         ("lsp", "ocaml") => crate::tools::remove_ocaml_package("ocaml-lsp-server"),

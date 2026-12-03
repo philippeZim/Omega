@@ -547,16 +547,29 @@ pub async fn install_server(app: AppHandle, window: tauri::WebviewWindow, kind: 
     if let Some(r) = remote_project(&window) {
         let tools = crate::remote::procs::tools_dir(&r).await?;
         return match kind.as_str() {
-            "python" | "typescript" => {
+            "python" => {
+                // ty's wheel carries the binary: the server's own uv or pip puts it in {tools}/ty/bin.
+                let target = format!("{tools}/ty");
+                let out = if crate::remote::procs::which(&r, "uv").await?.is_some() {
+                    crate::remote::procs::run(r.clone(), "uv".into(), ["pip", "install", "--quiet", "--upgrade", "--target", &target, "ty"].map(String::from).to_vec(), None).await?
+                } else {
+                    let py = if crate::remote::procs::which(&r, "python3").await?.is_some() { "python3" } else { "python" };
+                    crate::remote::procs::run(r.clone(), py.into(), ["-m", "pip", "install", "--quiet", "--upgrade", "--target", &target, "ty"].map(String::from).to_vec(), None).await?
+                };
+                if out.code != 0 {
+                    return Err(out.stderr.chars().take(800).collect());
+                }
+                Ok(format!("{target}/bin/ty"))
+            }
+            "typescript" => {
                 let target = format!("{tools}/{kind}");
                 let mut args = vec!["install".to_string(), "--prefix".into(), target.clone(), "--no-fund".into(), "--no-audit".into()];
-                args.extend(npm_packages(&kind).iter().map(|p| p.to_string()));
+                args.extend(npm_packages().iter().map(|p| p.to_string()));
                 let out = crate::remote::procs::run(r, "npm".into(), args, None).await?;
                 if out.code != 0 {
                     return Err(out.stderr.chars().take(800).collect());
                 }
-                let bin = if kind == "python" { "basedpyright-langserver" } else { "typescript-language-server" };
-                Ok(format!("{target}/node_modules/.bin/{bin}"))
+                Ok(format!("{target}/node_modules/.bin/typescript-language-server"))
             }
             "rust" => {
                 let out = crate::remote::procs::run(r, "rustup".into(), vec!["component".into(), "add".into(), "rust-analyzer".into()], None).await?;
@@ -579,12 +592,17 @@ pub async fn install_server(app: AppHandle, window: tauri::WebviewWindow, kind: 
             }
         };
         match kind.as_str() {
-            "python" | "typescript" => {
+            "python" => {
+                let bin = crate::tools::tool_install_blocking(&app, "ty")?;
+                // basedpyright, the server before ty (#322), is no longer used.
+                let _ = std::fs::remove_dir_all(dir.join("python"));
+                Ok(crate::env::norm(PathBuf::from(bin).join(if cfg!(windows) { "ty.exe" } else { "ty" })))
+            }
+            "typescript" => {
                 let target = dir.join(&kind);
                 std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-                run(crate::env::tool("npm")?.arg("install").arg("--prefix").arg(&target).arg("--no-fund").arg("--no-audit").args(npm_packages(&kind)))?;
-                let bin = if kind == "python" { "basedpyright-langserver" } else { "typescript-language-server" };
-                Ok(crate::env::norm(target.join("node_modules").join(".bin").join(bin)))
+                run(crate::env::tool("npm")?.arg("install").arg("--prefix").arg(&target).arg("--no-fund").arg("--no-audit").args(npm_packages()))?;
+                Ok(crate::env::norm(target.join("node_modules").join(".bin").join("typescript-language-server")))
             }
             "java" => crate::jdtls::install(&app, &dir),
             "rust" => {
@@ -603,14 +621,10 @@ pub async fn install_server(app: AppHandle, window: tauri::WebviewWindow, kind: 
     .map_err(|e| e.to_string())?
 }
 
-/// npm packages of a managed language server. TypeScript is pinned to 5: TypeScript 7 (the
+/// npm packages of the managed TypeScript server. TypeScript is pinned to 5: TypeScript 7 (the
 /// native port) ships no `lib/tsserver.js`, which typescript-language-server needs.
-fn npm_packages(kind: &str) -> &'static [&'static str] {
-    if kind == "python" {
-        &["basedpyright"]
-    } else {
-        &["typescript@5", "typescript-language-server"]
-    }
+fn npm_packages() -> &'static [&'static str] {
+    &["typescript@5", "typescript-language-server"]
 }
 
 /// Installs a debug adapter into the tools dir and returns its main path.
@@ -850,8 +864,7 @@ mod tests {
 
     #[test]
     fn typescript_is_pinned_to_a_version_with_tsserver() {
-        assert!(npm_packages("typescript").contains(&"typescript@5"));
-        assert_eq!(npm_packages("python"), &["basedpyright"]);
+        assert!(npm_packages().contains(&"typescript@5"));
     }
     use std::io::Cursor;
 

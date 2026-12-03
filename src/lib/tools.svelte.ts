@@ -122,7 +122,7 @@ export async function withInstallProgress<T>(id: string, label: string, run: () 
 }
 
 /** Backend progress id of a language-server install (see install_server in proc.rs). */
-export const serverProgressId = (kind: string) => (kind === "java" ? "jdtls" : kind === "clangd" ? "clangd" : `lsp-${kind}`);
+export const serverProgressId = (kind: string) => (kind === "java" ? "jdtls" : kind === "clangd" ? "clangd" : kind === "python" ? "ty" : `lsp-${kind}`);
 
 /** Runs a single install with progress UI. Returns true on success. */
 export async function installTool(id: ToolId): Promise<boolean> {
