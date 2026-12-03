@@ -9,6 +9,7 @@
  * Before anything is written every file is checked to still be what the server saw. If one changed,
  * nothing is applied; if a write fails halfway, what was written is put back.
  */
+import { keepVersion } from "../history.svelte";
 import * as ed from "../editor";
 import { ui } from "../ui.svelte";
 import { t } from "../i18n/index.svelte";
@@ -128,6 +129,8 @@ export async function applyPlan(plan: RenamePlan): Promise<ApplyResult> {
     const now = await currentText(f);
     if (!now || now.text !== f.pre || (f.kind === "disk" && now.raw !== f.raw)) return { ok: false, failed: f.path, reason: "changed" };
   }
+  // Each file's text before the rename goes into the local history (#171).
+  await Promise.all(plan.files.filter((f) => f.kind !== "shared").map((f) => keepVersion(f.path, "rename", f.kind === "open" ? f.pre : undefined)));
   // Disk files first: they're the ones that can fail. Editors and shared texts can't.
   const order = [...plan.files].sort((a, b) => Number(a.kind !== "disk") - Number(b.kind !== "disk"));
   const done: FilePlan[] = [];

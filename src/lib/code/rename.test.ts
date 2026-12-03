@@ -32,6 +32,8 @@ vi.mock("../api", () => ({
   },
 }));
 vi.mock("../ui.svelte", () => ({ ui: { toast: vi.fn() } }));
+const keepVersion = vi.hoisted(() => vi.fn(async (..._a: unknown[]) => {}));
+vi.mock("../history.svelte", () => ({ keepVersion }));
 
 const { applyPlan, planRename, planPreview, renameHooks, undoPlan, undoLastRename, rename, askPreview } = await import("./rename.svelte");
 const { ui } = await import("../ui.svelte");
@@ -101,6 +103,19 @@ describe("applying", () => {
     // The open tab's disk copy is its autosave's business.
     expect(h.disk.get("/p/open.ts")).toBe("stale disk copy");
     expect(filesChanged).toHaveBeenCalledWith(["/p/disk.ts"]);
+  });
+
+  test("the text before the rename goes into the local history first (#171)", async () => {
+    const plan = await planRename(setup(), "foo", "bar");
+    if ("error" in plan) throw new Error();
+    keepVersion.mockClear();
+    keepVersion.mockImplementation(async () => void expect(h.writes).toEqual([]));
+    await applyPlan(plan);
+    // Open tab: its editor text; disk file: read by the backend; shared text: the host's business.
+    expect(keepVersion.mock.calls.sort()).toEqual([
+      ["/p/disk.ts", "rename", undefined],
+      ["/p/open.ts", "rename", "foo();\nfoo();\n"],
+    ]);
   });
 
   test.each([
