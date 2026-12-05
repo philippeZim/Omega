@@ -36,6 +36,7 @@ import { git, push as gitPush, pull as gitPull, newBranch, cloneRepo, publishGit
 import { activeTab } from "./state.svelte";
 import { blameSettings, setGitBlame } from "./git/blame.svelte";
 import { MODES, type Mode } from "./modeList";
+import { hasHistory, openHistory } from "./history.svelte";
 
 export interface Command {
   id: string;
@@ -96,6 +97,7 @@ const APP_COMMANDS: CommandDef[] = [
   { id: "project.new", group: "files", keys: [], run: () => openNewProject() },
   { id: "tab.close", group: "files", keys: ["Mod-w"], run: () => app.activeId && closeInGroup(app.groups.focused, app.activeId) },
   { id: "tab.reopen", group: "files", keys: ["Mod-Shift-t"], run: reopenClosedTab },
+  { id: "file.history", group: "files", keys: [], run: () => openHistory(activeTab()?.path), when: () => hasHistory(activeTab()?.path) },
   { id: "tab.next", group: "files", keys: ["Mod-Tab"], run: () => cycleTab(1), inTerminal: true },
   { id: "tab.prev", group: "files", keys: ["Mod-Shift-Tab"], run: () => cycleTab(-1), inTerminal: true },
   { id: "group.splitRight", group: "window", keys: ["Mod-Alt-Backslash"], run: () => void splitGroup("right") },

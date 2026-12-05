@@ -10,6 +10,7 @@
   import { MODES } from "../lib/modeList";
   import { consumeDrop, pressTab, tabDrag } from "../lib/tabDrag.svelte";
   import { tick } from "svelte";
+  import { hasHistory, openHistory } from "../lib/history.svelte";
 
   let { gid }: { gid: string } = $props();
 
@@ -33,6 +34,7 @@
       { label: t("app.splitDown"), shortcut: shortcutLabel("group.splitDown"), action: () => splitGroup("down", gid, id) },
       ...(split ? [{ label: t("app.joinGroups"), action: joinGroups }] : []),
       ...(path ? [{ separator: true, label: "" }, { label: t("app.copyPath"), action: () => navigator.clipboard.writeText(path) }] : []),
+      ...(hasHistory(path) ? [{ label: t("app.history.menu"), shortcut: shortcutLabel("file.history"), action: () => openHistory(path) }] : []),
     ]);
   }
 

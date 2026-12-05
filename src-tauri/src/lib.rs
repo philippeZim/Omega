@@ -22,6 +22,7 @@ mod instance;
 mod lang_shadow;
 mod windows;
 mod recovery;
+mod history;
 mod cli;
 mod launcher;
 mod remote;
@@ -72,6 +73,7 @@ pub fn run() {
             use tauri::Manager;
             let tools = app.path().app_data_dir().map(|d| d.join("tools")).unwrap_or_else(|_| env::home().join(".omega-tools"));
             env::init(tools);
+            history::init(app.handle());
             std::thread::spawn(lang_shadow::sweep_stale);
             // Start the Claude Code IDE server before any terminal spawns (they get its port).
             let h = app.handle().clone();
@@ -160,6 +162,10 @@ pub fn run() {
             recovery::recovery_remove,
             recovery::recovery_clear,
             recovery::recovery_list,
+            history::history_set_enabled,
+            history::history_keep,
+            history::history_list,
+            history::history_read,
             windows::window_labels,
             windows::windows_unsaved,
             windows::window_unsaved_reply,

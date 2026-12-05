@@ -2,6 +2,19 @@
 
 All notable changes to Omega are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Omega uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-05
+
+### Added
+
+- **Local History:** before Omega overwrites a file, it keeps the earlier version. Right-click a tab or a file → Local History… (or use the command palette) to see the versions next to a diff with the current text, take changes back one by one or restore a whole version. Versions are kept for 30 days; secrets such as `.env` files and keys, binaries and very large files are never kept. You can turn it off in Settings → Code.
+- A "ty check" project action for Python projects that use uv.
+
+### Changed
+
+- **Python language server:** Python now uses ty instead of basedpyright. Omega downloads it by itself, and Python support no longer needs Node. ty is lenient about code without type annotations, so the strict-checking switch is gone.
+- In the editor, Tab accepts a suggestion and Enter always starts a new line.
+- Updated dependencies, including the editor components and the file watcher.
+
 ## [0.2.3] - 2026-12-02
 
 ### Added

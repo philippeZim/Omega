@@ -2,6 +2,7 @@
  * Control MCP tools: let AI agents operate the running app (state, commands, files, editor,
  * clicking, typing, screenshots, console, terminal). Executed here, transported by mcp_control.rs.
  */
+import { keepVersion } from "../history.svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { onGlobalChange } from "../windowStorage";
 import { listen } from "../windowEvents";
@@ -303,6 +304,7 @@ export const TOOLS: Tool[] = [
     inputSchema: obj({ path: str("Dateipfad"), content: str("Inhalt") }, ["path", "content"]),
     run: async ({ path, content }) => {
       const abs = path.startsWith("/") ? path : `${app.root}/${path}`;
+      await keepVersion(abs, "agent");
       await fsApi.writeFile(abs, content);
       app.treeVersion++;
       const { syncFromDisk } = await import("../state.svelte");

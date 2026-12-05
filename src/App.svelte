@@ -39,11 +39,14 @@
   import "./lib/ai/control.svelte";
   import "./lib/ai/ide.svelte";
   import DiffView from "./components/DiffView.svelte";
+  import HistoryView from "./components/HistoryView.svelte";
+  import { historyView, initLocalHistory } from "./lib/history.svelte";
   import { diffState, openDiff } from "./lib/git/diff.svelte";
   import { git, refresh as gitRefresh, startGitWatch } from "./lib/git/git.svelte";
   import { setGitGutterHooks, reloadGitHeads } from "./lib/git/gutter";
   import { setBlameRoot, reloadBlame } from "./lib/git/blame.svelte";
 
+  initLocalHistory();
   setGitGutterHooks({ root: () => git.top || app.root, menu: (e, items) => ui.openMenu(e, items), showDiff: openDiff });
   setBlameRoot(() => git.top || app.root);
   startGitWatch();
@@ -132,6 +135,9 @@
 {/if}
 {#if diffState.file}
   {#key diffState.file}<DiffView />{/key}
+{/if}
+{#if historyView.file}
+  {#key historyView.file}<HistoryView />{/key}
 {/if}
 {#if find.open}
   <FindInFiles />

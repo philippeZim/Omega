@@ -1,5 +1,5 @@
 //! Tools Omega can install by itself into its app-data folder (`tools/`), per OS and CPU:
-//! uv (Python), tectonic (LaTeX), Node.js, pnpm, CMake, Ninja, clangd, a JDK, Gradle, Rust (rustup),
+//! uv (Python), ty (the Python language server), tectonic (LaTeX), Node.js, pnpm, CMake, Ninja, clangd, a JDK, Gradle, Rust (rustup),
 //! Scala CLI with Coursier, sbt, OCaml through its own opam root, Mojo in its own Conda environment, Go (see `golang.rs`), a C/C++ compiler (llvm-mingw on Windows, Xcode Command Line Tools
 //! on macOS) and Git on Windows.
 //! Installed tools are recorded in `tools/managed.json` (tool id → folder with its executables);
@@ -259,19 +259,23 @@ struct Plan {
     exe: &'static str,
 }
 
+/// Release archive of an Astral tool (uv, ty) for an OS and CPU ("x86_64", "aarch64").
+fn astral_asset(id: &str, os: &str, arch: &str) -> String {
+    match os {
+        "windows" => format!("{id}-{arch}-pc-windows-msvc.zip"),
+        "macos" => format!("{id}-{arch}-apple-darwin.tar.gz"),
+        _ => format!("{id}-{arch}-unknown-linux-gnu.tar.gz"),
+    }
+}
+
 fn plan(id: &str) -> Result<Plan, String> {
     let arch = if ARM { "aarch64" } else { "x86_64" };
     let x = if ARM { "arm64" } else { "x64" };
     Ok(match id {
-        "uv" => {
-            let triple = match OS {
-                "windows" => format!("{arch}-pc-windows-msvc"),
-                "macos" => format!("{arch}-apple-darwin"),
-                _ => format!("{arch}-unknown-linux-gnu"),
-            };
-            let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
-            let file = format!("uv-{triple}.{ext}");
-            Plan { src: gh_asset("astral-sh/uv", |n| n == file)?, exe: "uv" }
+        // Astral's uv, and ty (Omega's Python language server): the same release layout.
+        "uv" | "ty" => {
+            let file = astral_asset(id, OS, arch);
+            Plan { src: gh_asset(&format!("astral-sh/{id}"), |n| n == file)?, exe: if id == "uv" { "uv" } else { "ty" } }
         }
         "tectonic" => {
             let triple = match OS {
@@ -1704,12 +1708,19 @@ mod tests {
         assert!(plan("rust").is_err());
     }
 
+    #[test]
+    fn astral_assets() {
+        assert_eq!(astral_asset("ty", "linux", "x86_64"), "ty-x86_64-unknown-linux-gnu.tar.gz");
+        assert_eq!(astral_asset("ty", "macos", "aarch64"), "ty-aarch64-apple-darwin.tar.gz");
+        assert_eq!(astral_asset("uv", "windows", "x86_64"), "uv-x86_64-pc-windows-msvc.zip");
+    }
+
     /// Network test: resolve, download, unpack and locate a few small tools (`cargo test -- --ignored`).
     #[test]
     #[ignore]
     fn install_small_tools() {
         let root = std::env::temp_dir().join(format!("omega-tools-test-{}", std::process::id()));
-        for id in ["ninja", "uv", "pnpm", "tectonic"] {
+        for id in ["ninja", "uv", "ty", "pnpm", "tectonic"] {
             let p = plan(id).unwrap();
             let tmp = root.join(format!(".{id}.dl"));
             std::fs::create_dir_all(&root).unwrap();

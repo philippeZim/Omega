@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts">
+  import { hasHistory, openHistory } from "../lib/history.svelte";
   import { fsChanges } from "../lib/fsWatch.svelte";
   import TreeNode from "./TreeNode.svelte";
   import { untrack } from "svelte";
@@ -184,6 +185,7 @@
       { label: t("app.import.paste"), action: paste },
       { separator: true, label: "" },
       { label: t("common.rename"), action: rename },
+      ...(!isDir && hasHistory(path) ? [{ label: t("app.history.menu"), action: () => openHistory(path) }] : []),
       { label: t("app.copyPath"), action: () => navigator.clipboard.writeText(path) },
       ...(app.root && inRoot(path, app.root) && path !== app.root
         ? [{ label: t("app.copyRelativePath"), action: () => navigator.clipboard.writeText(path.slice(app.root!.replace(/\/$/, "").length + 1)) }]

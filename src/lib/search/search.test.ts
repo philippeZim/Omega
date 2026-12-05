@@ -103,3 +103,14 @@ describe("replaceInFile matches like the line-based search", () => {
     expect(await replaced("xay\nz\n", "a", "[$`|$']")).toEqual({ count: 1, text: "x[x|y]y\nz\n" });
   });
 });
+
+it("keeps the file's text in the local history before replacing (#171)", async () => {
+  const calls: string[] = [];
+  mockIPC((cmd, args) => {
+    calls.push(cmd === "history_keep" ? `${cmd} ${(args as { reason: string }).reason}` : cmd);
+    return cmd === "read_file" ? "foo\n" : null;
+  });
+  Object.assign(find, { query: "foo", replacement: "X", regex: false, wholeWord: false, caseSensitive: true });
+  await replaceInFile("/w/a.txt");
+  expect(calls).toEqual(["read_file", "history_keep replace", "write_file"]);
+});

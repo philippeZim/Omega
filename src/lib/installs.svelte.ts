@@ -24,7 +24,7 @@ const TOOL_IDS: ToolId[] = ["uv", "tectonic", "node", "pnpm", "cmake", "ninja", 
 export function catalog(): Item[] {
   return [
     ...TOOL_IDS.map((id) => ({ id: `tool:${id}`, group: "tool" as const, label: TOOLS[id].label })),
-    { id: "lsp:python", group: "lsp", label: "basedpyright (Python)" },
+    { id: "lsp:python", group: "lsp", label: "ty (Python)" },
     { id: "lsp:typescript", group: "lsp", label: "typescript-language-server (JS/TS)" },
     { id: "lsp:java", group: "lsp", label: "Eclipse JDT LS (Java)" },
     { id: "lsp:rust", group: "lsp", label: "rust-analyzer (Rust)" },
@@ -130,7 +130,7 @@ export function manualHint(id: string): string {
   return "";
 }
 
-const LSP_PREREQ: Partial<Record<string, ToolId[]>> = { python: ["node"], typescript: ["node"], java: ["jdk"], rust: ["rust"], scala: ["jdk", "scala"], ocaml: ["ocaml"], go: ["go"] };
+const LSP_PREREQ: Partial<Record<string, ToolId[]>> = { typescript: ["node"], java: ["jdk"], rust: ["rust"], scala: ["jdk", "scala"], ocaml: ["ocaml"], go: ["go"] };
 
 /** opam works for a while: an open editor can start ocamllsp again from the files it is replacing. */
 const usesOcamllsp = (id: string) => id === "lsp:ocaml" || id === "tool:ocaml";

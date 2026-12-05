@@ -1,4 +1,5 @@
 /** Find/Replace in Files (PyCharm-style): live search, scopes, file mask, pinned results. */
+import { keepVersion } from "../history.svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "../windowEvents";
 import { app, openFile } from "../state.svelte";
@@ -291,6 +292,7 @@ export async function replaceInFile(file: string, onlyLine?: number): Promise<nu
   else original = await fsApi.readFile(file);
   const result = replaceText(original, re, onlyLine);
   if (!result.count) return 0;
+  await keepVersion(file, "replace", tab ? original : undefined);
   if (tab) ed.replaceDocText(tab.id, result.text);
   else await fsApi.writeFile(file, result.text);
   return result.count;

@@ -81,7 +81,7 @@ test.each([
   "/home/eron/.cargo/registry/src/index/serde-1/lib.rs",
   "/home/eron/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/lib.rs",
   "/usr/include/stdio.h",
-  "/home/eron/.local/share/omega/tools/python/node_modules/basedpyright/dist/typeshed-fallback/stdlib/builtins.pyi",
+  "/home/eron/.cache/ty/vendored/typeshed/2e4d4dcf657f/stdlib/builtins.pyi",
 ])("%s is a library location", (p) => {
   expect(isKnownLibrary(p)).toBe(true);
 });

@@ -15,12 +15,12 @@
   import * as ed from "../lib/editor";
   import KeybindingEditor from "./KeybindingEditor.svelte";
   import { app, activeTab, toggleSpell, setSpellLang, spellLangFor } from "../lib/state.svelte";
+  import { historySettings, setLocalHistory } from "../lib/history.svelte";
   import { remoteImages, setAlwaysAllowImages } from "../lib/markdown/remoteImages.svelte";
   import { SPELL_LANGS } from "../lib/spell";
   import { control, setControlEnabled, regenerateToken, mcpAddCommand, setControlPort } from "../lib/ai/control.svelte";
   import { ideLink, AGENTS, startAgent, isConnected, detectAgents, type Agent } from "../lib/ai/ide.svelte";
   import { runCommand, listShells, shellPref, setDefaultShell } from "../lib/terminal.svelte";
-  import { lspSettings, setStrictPython } from "../lib/code/lsp.svelte";
   import { power, setKeepAwake } from "../lib/power.svelte";
   import { updater, checkForUpdates } from "../lib/updater.svelte";
   import { REPO } from "../lib/report.svelte";
@@ -139,12 +139,12 @@
         <h2>{t("app.settings.tab.code")}</h2>
         <div class="box">
           <div class="srow">
-            <div><b>{t("app.settings.strictPython")}</b><span class="sub2">{t("app.settings.strictPythonSub")}</span></div>
-            <button class="switch" class:on={lspSettings.strictPython} onclick={() => setStrictPython(!lspSettings.strictPython)} role="switch" aria-checked={lspSettings.strictPython} aria-label={t("app.settings.strictPython")}><span></span></button>
-          </div>
-          <div class="srow">
             <div><b>{t("app.settings.gitBlame")}</b><span class="sub2">{t("app.settings.gitBlameSub")}</span></div>
             <button class="switch" class:on={blameSettings.enabled} onclick={() => setGitBlame(!blameSettings.enabled)} role="switch" aria-checked={blameSettings.enabled} aria-label={t("app.settings.gitBlame")}><span></span></button>
+          </div>
+          <div class="srow">
+            <div><b>{t("app.settings.localHistory")}</b><span class="sub2">{t("app.settings.localHistorySub")}</span></div>
+            <button class="switch" class:on={historySettings.enabled} onclick={() => setLocalHistory(!historySettings.enabled)} role="switch" aria-checked={historySettings.enabled} aria-label={t("app.settings.localHistory")}><span></span></button>
           </div>
           <div class="srow">
             <div><b>{t("app.settings.remoteImages")}</b><span class="sub2">{t("app.settings.remoteImagesSub")}</span></div>
