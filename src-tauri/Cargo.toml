@@ -1,6 +1,6 @@
 [package]
 name = "ide"
-version = "0.2.3"
+version = "0.2.4"
 description = "Omega – an editor for text, Markdown, LaTeX and code"
 authors = ["philippeZim"]
 repository = "https://github.com/philippeZim/Omega"
