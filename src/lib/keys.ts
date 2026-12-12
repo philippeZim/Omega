@@ -34,21 +34,31 @@ function keyName(e: KeyboardEvent): string {
   return k;
 }
 
+/**
+ * Binding strings this event could satisfy, in two tiers: by the produced character first, then by
+ * the physical key. A character match wins, so Ctrl and the "+" key on a German keyboard is zoom
+ * (Mod-Plus), not the US key at that position (Mod-BracketRight, #336).
+ */
+export function candidateTiers(e: KeyboardEvent, mac = IS_MAC): [string[], string[]] {
+  if (MODIFIER_KEYS.has(e.key) || (mac && macTyping(e))) return [[], []];
+  const chars = new Set<string>();
+  const name = keyName(e);
+  chars.add([...mods(e, true, mac), name].join("-"));
+  // Shifted symbols ("/" = Shift+7 on German keyboards) match bindings written without Shift.
+  if (e.shiftKey && e.key.length === 1 && !/[a-z0-9]/i.test(e.key)) chars.add([...mods(e, false, mac), name].join("-"));
+  // Physical key (layout independent): Backquote, BracketLeft, Digit1, KeyD …
+  const codes = new Set<string>();
+  if (e.code) {
+    codes.add([...mods(e, true, mac), e.code].join("-"));
+    const m = /^(Key|Digit)(.)$/.exec(e.code);
+    if (m) codes.add([...mods(e, true, mac), m[2].toLowerCase()].join("-"));
+  }
+  return [[...chars], [...codes].filter((c) => !chars.has(c))];
+}
+
 /** All binding strings this event could satisfy. */
 export function candidates(e: KeyboardEvent, mac = IS_MAC): string[] {
-  if (MODIFIER_KEYS.has(e.key) || (mac && macTyping(e))) return [];
-  const out = new Set<string>();
-  const name = keyName(e);
-  out.add([...mods(e, true, mac), name].join("-"));
-  // Shifted symbols ("/" = Shift+7 on German keyboards) match bindings written without Shift.
-  if (e.shiftKey && e.key.length === 1 && !/[a-z0-9]/i.test(e.key)) out.add([...mods(e, false, mac), name].join("-"));
-  // Physical key (layout independent): Backquote, BracketLeft, Digit1, KeyD …
-  if (e.code) {
-    out.add([...mods(e, true, mac), e.code].join("-"));
-    const m = /^(Key|Digit)(.)$/.exec(e.code);
-    if (m) out.add([...mods(e, true, mac), m[2].toLowerCase()].join("-"));
-  }
-  return [...out];
+  return candidateTiers(e, mac).flat();
 }
 
 /** The canonical binding string recorded for an event (used by the shortcut editor). */

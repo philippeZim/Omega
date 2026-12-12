@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { KEYMAPS } from "./keymaps";
 import { formatKey, normalize } from "./keys";
 import { dictionaries } from "./i18n/strings";
-import { COMMANDS, applyKeymap, availableCommands, conflicts, defaultKeysFor, handleGlobalKey, handleZenEscape, keymapState, keysFor, modeNames, modeSwitchLabel, resetAllKeys, setKeys, shortcutLabel, withShortcut } from "./commands.svelte";
+import { COMMANDS, applyKeymap, availableCommands, conflicts, defaultKeysFor, handleEditorKey, handleGlobalKey, handleZenEscape, keymapState, keysFor, modeNames, modeSwitchLabel, resetAllKeys, setKeys, shortcutLabel, withShortcut } from "./commands.svelte";
 import { toggleZone } from "./layout.svelte";
 import { settings } from "./settings.svelte";
 import { ui } from "./ui.svelte";
@@ -171,6 +171,12 @@ describe("handleGlobalKey", () => {
     handleGlobalKey(e);
     expect(e.defaultPrevented).toBe(true);
     expect((settings as unknown as { open: boolean }).open).toBe(true);
+  });
+
+  test("German Ctrl and the + key zooms in the editor, not indent by the US key position (#336)", () => {
+    const e = new KeyboardEvent("keydown", { key: "+", code: "BracketRight", ctrlKey: true, cancelable: true });
+    expect(handleEditorKey(e, {} as never)).toBe(false);
+    expect(e.defaultPrevented).toBe(false);
   });
 
   test("blocks reload (F5) when no command matches", () => {
