@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod mac_menu;
 mod asset;
 mod checksum;
 mod fs;
@@ -73,6 +75,10 @@ pub fn run() {
             use tauri::Manager;
             let tools = app.path().app_data_dir().map(|d| d.join("tools")).unwrap_or_else(|_| env::home().join(".omega-tools"));
             env::init(tools);
+            #[cfg(target_os = "macos")]
+            if let Err(e) = mac_menu::install(app) {
+                eprintln!("menu: {e}");
+            }
             history::init(app.handle());
             std::thread::spawn(lang_shadow::sweep_stale);
             // Start the Claude Code IDE server before any terminal spawns (they get its port).
