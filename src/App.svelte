@@ -55,6 +55,12 @@
     void app.root;
     gitRefresh();
   });
+  // Opening the settings closes the search popups, which would otherwise stay on top (#335).
+  $effect(() => {
+    if (!settings.open) return;
+    find.open = false;
+    palette.open = false;
+  });
   $effect(() => {
     void git.headVersion;
     reloadGitHeads();
@@ -174,6 +180,8 @@
   }
   .main {
     position: relative;
+    /* Own stacking context: the editor's search panel (z-index 300), gutters and tooltips stay below the settings and dialogs (#335). */
+    isolation: isolate;
     flex: 1;
     display: flex;
     gap: var(--gap);
