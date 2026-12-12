@@ -39,6 +39,8 @@ import { activeTab } from "./state.svelte";
 import { blameSettings, setGitBlame } from "./git/blame.svelte";
 import { MODES, type Mode } from "./modeList";
 import { hasHistory, openHistory } from "./history.svelte";
+import { listen } from "./windowEvents";
+import { IS_MAC } from "./platform";
 
 export interface Command {
   id: string;
@@ -419,3 +421,6 @@ ed.setKeyHandler(handleEditorKey);
 /** True if the key event is an app shortcut that also works while a terminal has focus. */
 export const isTerminalShortcut = (e: KeyboardEvent) => !!find(e, "app")?.inTerminal;
 setTerminalKeyFilter(isTerminalShortcut);
+
+// macOS menu bar: Omega → Settings… (#330).
+if (IS_MAC) listen("open-settings", () => (settings.open = true)).catch(() => {});
