@@ -180,6 +180,8 @@
   }
   .main {
     position: relative;
+    /* Own stacking context: the editor's search panel (z-index 300), gutters and tooltips stay below the settings and dialogs (#335). */
+    isolation: isolate;
     flex: 1;
     display: flex;
     gap: var(--gap);
