@@ -6,7 +6,9 @@
 import type { EditorView } from "@codemirror/view";
 import { onGlobalChange } from "./windowStorage";
 import { newWindow } from "./windowActions";
-import { candidates, formatKey, normalize } from "./keys";
+import { candidates, formatKey, macDefaults, normalize as norm } from "./keys";
+
+const normalize = (k: string) => norm(k);
 import { EDITOR_COMMANDS, type CommandGroup } from "./editorCommands";
 import { openManager } from "./remote/ssh.svelte";
 import { KEYMAPS, type KeymapId } from "./keymaps";
@@ -220,13 +222,13 @@ function presetBase(id: KeymapId): Record<string, string[]> {
   const preset = KEYMAPS.find((k) => k.id === id)?.keys ?? {};
   // Only keys a command newly gets count as claimed; clashes Omega already has (and resolves by scope) stay.
   const claimed = COMMANDS.filter((c) => c.id in preset).map((c) => {
-    const own = c.keys.map(normalize);
-    return { c, keys: preset[c.id].map(normalize).filter((k) => !own.includes(k)) };
+    const own = macDefaults(c.keys).map(normalize);
+    return { c, keys: macDefaults(preset[c.id]).map(normalize).filter((k) => !own.includes(k)) };
   });
   base = {};
   for (const c of COMMANDS) {
-    if (c.id in preset) base[c.id] = preset[c.id].map(normalize);
-    else base[c.id] = c.keys.map(normalize).filter((k) => !claimed.some((p) => p.keys.includes(k) && modesOverlap(p.c, c)));
+    if (c.id in preset) base[c.id] = macDefaults(preset[c.id]).map(normalize);
+    else base[c.id] = macDefaults(c.keys).map(normalize).filter((k) => !claimed.some((p) => p.keys.includes(k) && modesOverlap(p.c, c)));
   }
   baseCache.set(id, base);
   return base;
@@ -364,7 +366,7 @@ export function handleGlobalKey(e: KeyboardEvent) {
     return;
   }
   if (inTerminal && !c.inTerminal) return;
-  if (inInput && (c.confirmKey || (!e.ctrlKey && !e.altKey && !/^F\d+$/.test(e.key)))) return;
+  if (inInput && (c.confirmKey || (!e.ctrlKey && !e.metaKey && !e.altKey && !/^F\d+$/.test(e.key)))) return;
   e.preventDefault();
   e.stopPropagation();
   if (c.confirmKey) c.confirmKey().then((ok) => ok && c.run());

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { bindingFromEvent, candidates, formatKey, normalize } from "./keys";
+import { bindingFromEvent, candidates, formatKey, macDefaults, normalize } from "./keys";
 import { setLocale } from "./i18n/index.svelte";
 
 const ev = (key: string, code: string, m: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) =>
@@ -95,10 +95,38 @@ describe("formatKey", () => {
   test("German labels", () => {
     setLocale("de");
     expect(formatKey("Mod-Delete")).toBe("Strg Entf");
-    expect(formatKey("Mod-Backquote")).toBe("Strg ^");
+    // Physical keys follow the keyboard (system language, en-US here), not the UI language (#334).
+    expect(formatKey("Mod-Backquote")).toBe("Strg `");
   });
 
   test("a literal '-' key (\"Mod--\")", () => {
     expect(formatKey("Mod--")).toBe("Ctrl -");
+  });
+});
+
+describe("macOS (#329, #334)", () => {
+  test("Command is Mod, Control is Ctrl", () => {
+    expect(candidates(ev("s", "KeyS", { metaKey: true }), true)).toContain("Mod-s");
+    const c = candidates(ev("s", "KeyS", { ctrlKey: true }), true);
+    expect(c).toContain("Ctrl-s");
+    expect(c).not.toContain("Mod-s");
+  });
+  test("Option with a typing key is never a shortcut", () => {
+    expect(candidates(ev("[", "Digit5", { altKey: true }), true)).toEqual([]);
+    expect(candidates(ev("Dead", "KeyN", { altKey: true }), true)).toEqual([]);
+    expect(bindingFromEvent(ev("@", "KeyL", { altKey: true }), true)).toBeNull();
+    expect(candidates(ev("ArrowUp", "ArrowUp", { altKey: true }), true)).toContain("Alt-ArrowUp");
+  });
+  test("normalize keeps Ctrl apart from Mod", () => {
+    expect(normalize("Shift-Ctrl-Mod-x", true)).toBe("Mod-Ctrl-Shift-x");
+    expect(normalize("Cmd-s", true)).toBe("Mod-s");
+  });
+  test("defaults move off Option and system keys", () => {
+    expect(macDefaults(["Alt-1"], true)).toEqual(["Ctrl-1"]);
+    expect(macDefaults(["Shift-Alt-f", "Mod-Alt-l"], true)).toEqual(["Ctrl-Shift-f", "Mod-Alt-l"]);
+    expect(macDefaults(["Alt-ArrowUp", "Alt-F7"], true)).toEqual(["Alt-ArrowUp", "Alt-F7"]);
+    expect(macDefaults(["Mod-Backquote", "Alt-4"], true)).toEqual(["Ctrl-Backquote", "Ctrl-4"]);
+    expect(macDefaults(["Mod-f", "Mod-h"], true)).toEqual(["Mod-f"]);
+    expect(macDefaults(["Alt-1"], false)).toEqual(["Alt-1"]);
   });
 });

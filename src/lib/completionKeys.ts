@@ -11,8 +11,6 @@ import {
 /** CodeMirror's completion keymap with Tab instead of Enter as the accept key. */
 export const completionKeys = [
   { key: "Ctrl-Space", run: startCompletion },
-  { mac: "Alt-`", run: startCompletion },
-  { mac: "Alt-i", run: startCompletion },
   { key: "Escape", run: closeCompletion },
   { key: "ArrowDown", run: moveCompletionSelection(true) },
   { key: "ArrowUp", run: moveCompletionSelection(false) },

@@ -96,7 +96,7 @@ describe("presets and overrides", () => {
     expect(localStorage.getItem("keymap.preset")).toBe("vscode");
     expect(keysFor("search.actions")).toEqual(["Mod-Shift-p", "F1"]);
     expect(keysFor("app.help")).toEqual([]);
-    for (const [id, keys] of Object.entries(KEYMAPS.find((k) => k.id === "vscode")!.keys)) expect(defaultKeysFor(id)).toEqual(keys.map(normalize));
+    for (const [id, keys] of Object.entries(KEYMAPS.find((k) => k.id === "vscode")!.keys)) expect(defaultKeysFor(id)).toEqual(keys.map((k) => normalize(k)));
   });
 
   test("keys a preset gives to another command are dropped (modes overlap)", () => {
