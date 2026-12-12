@@ -55,6 +55,12 @@
     void app.root;
     gitRefresh();
   });
+  // Opening the settings closes the search popups, which would otherwise stay on top (#335).
+  $effect(() => {
+    if (!settings.open) return;
+    find.open = false;
+    palette.open = false;
+  });
   $effect(() => {
     void git.headVersion;
     reloadGitHeads();
