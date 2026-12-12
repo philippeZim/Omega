@@ -6,7 +6,7 @@
 import type { EditorView } from "@codemirror/view";
 import { onGlobalChange } from "./windowStorage";
 import { newWindow } from "./windowActions";
-import { candidates, formatKey, macDefaults, normalize as norm } from "./keys";
+import { candidateTiers, formatKey, macDefaults, normalize as norm } from "./keys";
 
 const normalize = (k: string) => norm(k);
 import { EDITOR_COMMANDS, type CommandGroup } from "./editorCommands";
@@ -325,21 +325,27 @@ function active(c: Command) {
 /** Commands with a `when` guard first, so a shared key (VS Code F5: continue while debugging, else start) picks the specific one. */
 const BY_PRIORITY = [...COMMANDS].sort((a, b) => Number(!a.when) - Number(!b.when));
 
-function find(e: KeyboardEvent, scope: Command["scope"] | null) {
-  const cands = candidates(e).map(normalize);
-  if (!cands.length) return null;
-  for (const c of BY_PRIORITY) {
-    if (scope && c.scope !== scope) continue;
-    if (!active(c)) continue;
-    if (keysFor(c.id).some((k) => cands.includes(k))) return c;
+/**
+ * The command for a key, searching `scopes` in order. A match by the typed character beats one by
+ * the physical key in any scope (#336).
+ */
+function find(e: KeyboardEvent, ...scopes: Command["scope"][]) {
+  for (const tier of candidateTiers(e)) {
+    const cands = tier.map(normalize);
+    if (!cands.length) continue;
+    for (const scope of scopes)
+      for (const c of BY_PRIORITY) {
+        if (c.scope !== scope || !active(c)) continue;
+        if (keysFor(c.id).some((k) => cands.includes(k))) return c;
+      }
   }
   return null;
 }
 
-/** Editor keydown (runs before CodeMirror's own keymaps). */
+/** Editor keydown (runs before CodeMirror's own keymaps). An app command that fits better is left to the window handler. */
 export function handleEditorKey(e: KeyboardEvent, view: EditorView): boolean {
-  const c = find(e, "editor");
-  if (!c) return false;
+  const c = find(e, "editor", "app");
+  if (c?.scope !== "editor") return false;
   const handled = c.run(view) !== false;
   if (handled) e.preventDefault();
   return handled;
